@@ -13,8 +13,9 @@ from sha256 import sha256
 from ._name import X509Error, Name, encode_name
 from ._cert import Certificate, parse_certificate
 from ._key import ed25519_public_key, ed25519_sign, ed25519_spki, ed25519_private_key_pem
+from ._key import p256_public_key, p256_sign, p256_spki, p256_private_key_pem
 from ._ip import parse_ip, format_ip
-from ._oid import OID_SIG_ED25519, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_KEY_USAGE, OID_EXT_EXTENDED_KEY_USAGE, OID_EXT_SUBJECT_ALT_NAME, OID_EXT_SUBJECT_KEY_ID, OID_EXT_AUTHORITY_KEY_ID, OID_EXT_NAME_CONSTRAINTS, OID_EKU_SERVER_AUTH, OID_EKU_CLIENT_AUTH, KU_DIGITAL_SIGNATURE, KU_CERT_SIGN, KU_CRL_SIGN
+from ._oid import OID_SIG_ED25519, OID_SIG_ECDSA_SHA256, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_KEY_USAGE, OID_EXT_EXTENDED_KEY_USAGE, OID_EXT_SUBJECT_ALT_NAME, OID_EXT_SUBJECT_KEY_ID, OID_EXT_AUTHORITY_KEY_ID, OID_EXT_NAME_CONSTRAINTS, OID_EKU_SERVER_AUTH, OID_EKU_CLIENT_AUTH, KU_DIGITAL_SIGNATURE, KU_CERT_SIGN, KU_CRL_SIGN
 
 class CertParams:
     """What to put in a certificate. `subject` is a flat list
@@ -230,3 +231,57 @@ def generate_local_tls_certificate(seed: list[int], hosts: list[str], not_before
             p.dns_names.append(h)
     der: list[int] = generate_self_signed(seed, p)
     return LocalTlsCertificate(der, certificate_pem(der), ed25519_private_key_pem(seed), seed, ed25519_public_key(seed))
+
+# ---- NIST P-256 (secp256r1) -------------------------------------------------
+#
+# The same three functions, signing with a P-256 private scalar instead of an
+# Ed25519 seed (through `tigr-p256`). Browsers and many TLS clients reject an
+# Ed25519-only server certificate; this is what a self-signed gateway
+# certificate needs to look the way `openssl`/browsers expect. Key usage,
+# extensions, serial and SAN handling are identical to the Ed25519 path above.
+
+def issue_certificate_p256(p: CertParams, subject_public_key: list[int], issuer_name_der: list[int], issuer_priv: list[int], issuer_key_id: list[int]) -> list[int]:
+    """DER certificate for `subject_public_key` (65 byte uncompressed P-256
+    point) signed by the P-256 private scalar `issuer_priv` (32 bytes,
+    ecdsa-with-SHA256). Raises X509Error for invalid parameters."""
+    if len(subject_public_key) != 65 or subject_public_key[0] != 4:
+        raise X509Error("x509: a P-256 public key is 65 bytes, uncompressed")
+    if p.not_after < p.not_before:
+        raise X509Error("x509: not_after is before not_before")
+    try:
+        serial: list[int] = p.serial
+        if len(serial) == 0:
+            serial = _default_serial(subject_public_key, p.not_before)
+        sig_alg: list[int] = encode_sequence([encode_oid(OID_SIG_ECDSA_SHA256)])
+        subject: list[int] = encode_name(p.subject)
+        tbs_parts: list[list[int]] = [encode_explicit(0, encode_int(2)), encode_integer_unsigned(serial), sig_alg, issuer_name_der, encode_sequence([encode_time(p.not_before), encode_time(p.not_after)]), subject, p256_spki(subject_public_key), _extensions(p, subject_public_key, issuer_key_id)]
+        tbs: list[int] = encode_sequence(tbs_parts)
+        sig: list[int] = p256_sign(issuer_priv, tbs)
+        return encode_sequence([tbs, sig_alg, encode_tlv(3, [0] + sig)])
+    except Asn1Error as e:
+        raise X509Error("x509: " + e.msg)
+
+def generate_self_signed_p256(priv: list[int], p: CertParams) -> list[int]:
+    """Self-signed DER certificate for the P-256 private scalar `priv`."""
+    pub: list[int] = p256_public_key(priv)
+    name: list[int] = encode_name(p.subject)
+    if len(p.subject) == 0:
+        name = encode_sequence([])
+    return issue_certificate_p256(p, pub, name, priv, [])
+
+def generate_local_tls_certificate_p256(priv: list[int], hosts: list[str], not_before: int, valid_days: int) -> LocalTlsCertificate:
+    """Self-signed P-256 leaf certificate for a local TLS endpoint, matching
+    what Go's `crypto/tls`/`crypto/ecdsa` produce (ECDSA P-256, SEC1 private
+    key). Same host handling as `generate_local_tls_certificate`. The result's
+    `seed` is the 32 byte private scalar and `public_key` the 65 byte
+    uncompressed point."""
+    if len(hosts) == 0:
+        raise X509Error("x509: give at least one host name or address")
+    p: CertParams = CertParams(["CN", hosts[0]], not_before, not_before + valid_days * 86400)
+    for h in hosts:
+        if len(parse_ip(h)) > 0:
+            p.ip_addresses.append(h)
+        else:
+            p.dns_names.append(h)
+    der: list[int] = generate_self_signed_p256(priv, p)
+    return LocalTlsCertificate(der, certificate_pem(der), p256_private_key_pem(priv), priv, p256_public_key(priv))

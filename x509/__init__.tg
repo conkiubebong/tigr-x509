@@ -14,6 +14,8 @@ from ._oid import *
 from ._ip import parse_ip, format_ip, ip_in_network
 from ._cert import Extension, IpConstraint, Certificate, parse_certificate
 from ._key import SIG_OK, SIG_BAD, SIG_UNSUPPORTED, ed25519_public_key, ed25519_sign, ed25519_spki, ed25519_private_key_der, parse_ed25519_private_key, ed25519_private_key_pem, parse_ed25519_private_key_pem, check_signature, check_signature_from
+from ._key import p256_public_key, p256_sign, p256_spki, p256_private_key_der, parse_p256_private_key, p256_private_key_pem, parse_p256_private_key_pem
 from ._verify import VerifyOptions, VerifyResult, verify_chain, verify_hostname
 from ._build import CertParams, LocalTlsCertificate, issue_certificate, generate_self_signed, certificate_pem, generate_local_tls_certificate
+from ._build import issue_certificate_p256, generate_self_signed_p256, generate_local_tls_certificate_p256
 from ._api import parse_certificate_pem, parse_certificates_pem, fingerprint_sha256, certificate_summary

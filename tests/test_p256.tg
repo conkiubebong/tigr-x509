@@ -1,0 +1,117 @@
+"""Unit tests of the P-256 (ECDSA secp256r1) certificate generation added to
+tigr-x509: key derivation, SEC1 private key PEM round trip, SPKI encoding,
+self-signed certificate generation and parsing, and that the signature the
+module produces actually verifies with tigr-p256 (x509's own `check_signature`
+still reports SIG_UNSUPPORTED for ECDSA; the caller checks it, the way
+tigr-tls does for the chains it verifies).
+
+Run from the repository root: daomai build <paths> tests/test_p256.tg --release -o test_p256.exe
+"""
+
+from asn1 import hex_of, utf8_encode
+from sha256 import sha256
+from p256 import ecdsa_verify, sig_from_der
+from x509 import *
+
+class Tally:
+    def __init__(self):
+        self.checks = 0
+        self.failures = 0
+
+T: Tally = Tally()
+
+def check(name: str, cond: bool) -> None:
+    T.checks = T.checks + 1
+    if not cond:
+        T.failures = T.failures + 1
+        print("FAIL " + name)
+
+def priv_of(n: int) -> list[int]:
+    # A valid, distinct 32 byte scalar per n (clearly below the curve order).
+    out: list[int] = []
+    for i in range(32):
+        out.append((i * 7 + n * 3 + 1) % 250)
+    out[0] = out[0] | 1
+    return out
+
+def main() -> int:
+    priv: list[int] = priv_of(1)
+    pub: list[int] = p256_public_key(priv)
+    check("p256 public key is 65 bytes uncompressed", len(pub) == 65 and pub[0] == 4)
+
+    # SEC1 private key PEM round trip.
+    pem_text: str = p256_private_key_pem(priv)
+    check("p256 pem mentions EC PRIVATE KEY", "EC PRIVATE KEY" in pem_text)
+    back: list[int] = parse_p256_private_key_pem(utf8_encode(pem_text))
+    check("p256 key pem roundtrip", hex_of(back) == hex_of(priv))
+
+    der_direct: list[int] = p256_private_key_der(priv)
+    check("p256 der roundtrip", hex_of(parse_p256_private_key(der_direct)) == hex_of(priv))
+    ok_bad: bool = False
+    try:
+        parse_p256_private_key([1, 2, 3])
+    except X509Error as e:
+        ok_bad = True
+    check("bad sec1 key rejected", ok_bad)
+
+    # SPKI is well formed DER starting with the EC OID machinery; exact shape
+    # checked indirectly through the certificate's own public_key field below.
+    spki: list[int] = p256_spki(pub)
+    check("p256 spki non-empty", len(spki) > 0)
+    ok_bad2: bool = False
+    try:
+        p256_spki([1, 2, 3])
+    except X509Error as e:
+        ok_bad2 = True
+    check("p256 spki rejects bad point", ok_bad2)
+
+    # Self-signed leaf, as active-viewcontrol's TLS listener will generate.
+    lc: LocalTlsCertificate = generate_local_tls_certificate_p256(priv, ["localhost", "127.0.0.1"], 1000, 3650)
+    cert: Certificate = parse_certificate(lc.cert_der)
+    check("p256 cert key alg is id-ecPublicKey", cert.key_alg_oid == OID_KEY_EC)
+    check("p256 cert curve is prime256v1", cert.key_params_oid == OID_CURVE_P256)
+    check("p256 cert sig alg is ecdsa-with-SHA256", cert.sig_alg_oid == OID_SIG_ECDSA_SHA256)
+    check("p256 cert public key matches", hex_of(cert.public_key) == hex_of(pub))
+    check("p256 cert has dns name", "localhost" in cert.dns_names)
+    check("p256 cert has ip address", len(cert.ip_addresses) == 1)
+    check("p256 cert not CA", not cert.is_ca)
+    check("p256 cert validity", cert.not_before == 1000 and cert.not_after == 1000 + 3650 * 86400)
+
+    # x509 reports ECDSA signatures as unsupported for verification (documented
+    # limit); the caller (tigr-tls, or this test) checks it with tigr-p256 directly.
+    check("check_signature reports unsupported for ecdsa", check_signature(cert, cert.key_alg_oid, cert.public_key) == SIG_UNSUPPORTED)
+    sig64: list[int] = sig_from_der(cert.signature)
+    check("der signature parses to 64 bytes", len(sig64) == 64)
+    digest: list[int] = sha256(cert.tbs)
+    check("self-signed p256 certificate signature verifies", ecdsa_verify(pub, digest, sig64))
+
+    # A flipped byte in the TBS must make the same signature fail.
+    tampered: list[int] = []
+    for b in cert.tbs:
+        tampered.append(b)
+    tampered[0] = tampered[0] ^ 1
+    check("tampered tbs fails verification", not ecdsa_verify(pub, sha256(tampered), sig64))
+
+    # issue_certificate_p256 directly: a CA issuing a leaf under a different key.
+    ca_priv: list[int] = priv_of(2)
+    ca_pub: list[int] = p256_public_key(ca_priv)
+    ca_params: CertParams = CertParams(["CN", "test CA"], 0, 4000000000)
+    ca_params.is_ca = True
+    ca_der: list[int] = generate_self_signed_p256(ca_priv, ca_params)
+    ca_cert: Certificate = parse_certificate(ca_der)
+    leaf_priv: list[int] = priv_of(3)
+    leaf_pub: list[int] = p256_public_key(leaf_priv)
+    leaf_params: CertParams = CertParams(["CN", "leaf"], 0, 4000000000)
+    leaf_der: list[int] = issue_certificate_p256(leaf_params, leaf_pub, ca_cert.subject.der, ca_priv, ca_cert.subject_key_id)
+    leaf_cert: Certificate = parse_certificate(leaf_der)
+    check("leaf issued by CA verifies under CA key", ecdsa_verify(ca_pub, sha256(leaf_cert.tbs), sig_from_der(leaf_cert.signature)))
+    check("leaf not self issued", not leaf_cert.is_self_issued())
+
+    print("p256 tests: " + str(T.checks) + " checks, " + str(T.failures) + " failures")
+    if T.failures > 0:
+        return 1
+    return 0
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

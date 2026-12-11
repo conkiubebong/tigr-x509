@@ -4,12 +4,14 @@ Signatures are checked with tigr-ed25519. ECDSA and RSA certificates parse,
 chain and validate in every other respect, but their signatures report
 SIG_UNSUPPORTED until Tigr has released primitives for them."""
 
-from asn1 import Asn1Error, Tlv, parse, children, decode_oid, decode_int, decode_octet_string, decode_bit_string, BitString, encode_sequence, encode_oid, encode_int, encode_octet_string, encode_bit_string, concat
+from asn1 import Asn1Error, Tlv, parse, children, decode_oid, decode_int, decode_octet_string, decode_bit_string, BitString, encode_sequence, encode_oid, encode_int, encode_octet_string, encode_bit_string, encode_explicit, concat
 from asn1 import TAG_SEQUENCE, TAG_INTEGER, TAG_OID, TAG_OCTET_STRING, TAG_BIT_STRING
 from pem import Block, encode, decode_all, PemError
 from ed25519_api import sign_bytes, verify_bytes, derive_public_key_bytes
+from p256 import public_key as p256_pub_from_priv, ecdsa_sign as p256_ecdsa_sign, sig_to_der as p256_sig_to_der
+from sha256 import sha256
 from ._name import X509Error
-from ._oid import OID_KEY_ED25519, OID_SIG_ED25519
+from ._oid import OID_KEY_ED25519, OID_SIG_ED25519, OID_KEY_EC, OID_CURVE_P256
 from ._cert import Certificate
 
 SIG_OK: int = 0
@@ -92,3 +94,94 @@ def check_signature(cert: Certificate, signer_key_alg_oid: str, signer_public_ke
 def check_signature_from(cert: Certificate, signer: Certificate) -> int:
     """Check `cert`'s signature with the public key of certificate `signer`."""
     return check_signature(cert, signer.key_alg_oid, signer.public_key)
+
+# ---- NIST P-256 (secp256r1) ------------------------------------------------
+#
+# Issuing ECDSA P-256 certificates, through `tigr-p256`. `check_signature`
+# above still reports SIG_UNSUPPORTED for ECDSA: this module parses and
+# structurally validates EC keys (see `_cert.tg`), but a caller that needs the
+# certificate's signature checked (not just generation) does that itself with
+# `tigr-p256.ecdsa_verify`, the way `tigr-tls` does for the chains it verifies.
+
+def p256_public_key(priv: list[int]) -> list[int]:
+    """The 65 byte uncompressed SEC1 public key (04 || X || Y) for a 32 byte
+    private scalar. Raises X509Error for an invalid scalar."""
+    if len(priv) != 32:
+        raise X509Error("x509: a P-256 private key is 32 bytes")
+    try:
+        return p256_pub_from_priv(priv)
+    except ValueError as e:
+        raise X509Error("x509: " + str(e))
+
+def p256_sign(priv: list[int], message: list[int]) -> list[int]:
+    """DER ECDSA signature (SEQUENCE of two INTEGERs) of SHA-256(`message`),
+    deterministic (RFC 6979)."""
+    if len(priv) != 32:
+        raise X509Error("x509: a P-256 private key is 32 bytes")
+    digest: list[int] = sha256(message)
+    try:
+        sig: list[int] = p256_ecdsa_sign(priv, digest)
+        return p256_sig_to_der(sig)
+    except ValueError as e:
+        raise X509Error("x509: " + str(e))
+
+def p256_spki(public_key: list[int]) -> list[int]:
+    """DER SubjectPublicKeyInfo of a P-256 uncompressed public key (65
+    bytes: 04 || X || Y)."""
+    if len(public_key) != 65 or public_key[0] != 4:
+        raise X509Error("x509: a P-256 public key is 65 bytes, uncompressed")
+    alg: list[int] = encode_sequence([encode_oid(OID_KEY_EC), encode_oid(OID_CURVE_P256)])
+    return encode_sequence([alg, encode_bit_string(public_key, 0)])
+
+def p256_private_key_der(priv: list[int]) -> list[int]:
+    """SEC1 ECPrivateKey DER (RFC 5915) of a 32 byte P-256 private scalar,
+    the format Go's `x509.MarshalECPrivateKey` writes. Treat the result as a
+    secret."""
+    if len(priv) != 32:
+        raise X509Error("x509: a P-256 private key is 32 bytes")
+    pub: list[int] = p256_public_key(priv)
+    params: list[int] = encode_explicit(0, encode_oid(OID_CURVE_P256))
+    pubkey: list[int] = encode_explicit(1, encode_bit_string(pub, 0))
+    return encode_sequence([encode_int(1), encode_octet_string(priv), params, pubkey])
+
+def p256_private_key_pem(priv: list[int]) -> str:
+    """SEC1 PEM text of a P-256 private scalar ("EC PRIVATE KEY" block), the
+    format `tigr-tls`'s `load_private_key_pem` reads back."""
+    return encode(Block("EC" + " PRIVATE KEY", [], [], p256_private_key_der(priv)))
+
+def parse_p256_private_key(der: list[int]) -> list[int]:
+    """The 32 byte private scalar inside a DER SEC1 ECPrivateKey. Raises
+    X509Error for any other key type or malformed data; does not require the
+    optional parameters or public key fields to be present, but checks the
+    curve OID when parameters are present."""
+    try:
+        t: Tlv = parse(der)
+        if t.tag != TAG_SEQUENCE:
+            raise X509Error("x509: malformed SEC1 private key")
+        k: list[Tlv] = children(der, t)
+        if len(k) < 2 or k[0].tag != TAG_INTEGER or k[1].tag != TAG_OCTET_STRING:
+            raise X509Error("x509: malformed SEC1 private key")
+        if decode_int(der, k[0]) != 1:
+            raise X509Error("x509: unsupported SEC1 version")
+        priv: list[int] = decode_octet_string(der, k[1])
+        if len(priv) != 32:
+            raise X509Error("x509: malformed P-256 private key")
+        i: int = 2
+        while i < len(k):
+            if k[i].tag == 0xA0:
+                params: list[Tlv] = children(der, k[i])
+                if len(params) == 1 and params[0].tag == TAG_OID:
+                    if decode_oid(der, params[0]) != OID_CURVE_P256:
+                        raise X509Error("x509: private key is not P-256")
+            i = i + 1
+        return priv
+    except Asn1Error as e:
+        raise X509Error("x509: malformed SEC1 private key")
+
+def parse_p256_private_key_pem(data: list[int]) -> list[int]:
+    """The private scalar of the first "EC PRIVATE KEY" block in `data`
+    (PEM bytes)."""
+    for b in decode_all(data):
+        if b.type == "EC" + " PRIVATE KEY":
+            return parse_p256_private_key(b.data)
+    raise X509Error("x509: no SEC1 private key block found")

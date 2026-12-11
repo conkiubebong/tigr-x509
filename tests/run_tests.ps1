@@ -8,13 +8,13 @@ Set-Location $root
 $daomai = if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }
 $parent = Split-Path -Parent $root
 $paths = @('--path', '.', '--path', 'tests')
-foreach ($p in 'tigr-asn1', 'tigr-sha256', 'tigr-ed25519', 'tigr-ed25519\ed25519_impl\exports', 'tigr-bytesutil', 'tigr-bytesutil\bytes_utils\exports') {
+foreach ($p in 'tigr-asn1', 'tigr-sha256', 'tigr-ed25519', 'tigr-ed25519\ed25519_impl\exports', 'tigr-bytesutil', 'tigr-bytesutil\bytes_utils\exports', 'tigr-p256', 'tigr-hmac') {
     $full = Join-Path $parent $p
     if (Test-Path $full) { $paths += @('--path', $full) }
 }
 New-Item -ItemType Directory -Force work\bin | Out-Null
 $failed = 0
-foreach ($test in 'test_api', 'test_corpus', 'test_chains') {
+foreach ($test in 'test_api', 'test_corpus', 'test_chains', 'test_p256') {
     & $daomai build "tests/$test.tg" @paths --release -o "work/bin/$test.exe"
     if ($LASTEXITCODE -ne 0) { $failed++; continue }
     & "work/bin/$test.exe"
