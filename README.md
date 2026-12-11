@@ -1,15 +1,17 @@
-# tigr-selftest-41036
+# tigr-x509
 
-Self test of the release tool.
+ASN.1 DER, PEM and X.509 certificates for Tigr: parse and build certificates and generate self-signed ones.
 
-## Install
+**Status: not released yet.** The repository holds the name and the standard layout. Nothing is published, so daomai install tigr-x509 does not work until the first release.
 
-```sh
-daomai install tigr-selftest-41036
-```
+## Planned scope
+
+- ASN.1 DER reading and writing of the types certificates use.
+- PEM encoding and decoding.
+- X.509 certificate parsing and self-signed certificate generation (for a local TLS endpoint).
 
 ## Import
 
 ```python
-import selftest
+import x509
 ```

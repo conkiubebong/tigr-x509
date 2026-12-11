@@ -1,4 +1,0 @@
-from selftest import twice
-
-assert twice(4) == 8
-print("ok")
