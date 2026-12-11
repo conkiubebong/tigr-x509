@@ -1,0 +1,10 @@
+{
+  "name": "tigr-selftest-41036",
+  "description": "Self test of the release tool.",
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "selftest"
+  ],
+  "verified_targets": []
+}
