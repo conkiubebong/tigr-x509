@@ -1,10 +1,23 @@
 {
   "name": "tigr-x509",
   "description": "ASN.1 DER, PEM and X.509 certificates: parse, build and generate self-signed certificates.",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr-x509/releases/download/v0.1.0/tigr-x509-v0.1.0.zip",
+      "sha256": "415c72f0061f9385f7e8ffa65f280ac0e8cd486989a92e6533b5dbb62b1346b3",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-asn1": "v0.1.0",
+        "tigr-ed25519": "v0.1.6",
+        "tigr-sha256": "v0.1.2"
+      }
+    }
+  },
   "imports": [
     "x509"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
