@@ -1,0 +1,157 @@
+"""Unit tests of the x509 API: IP text, names, host matching, Ed25519 keys
+(RFC 8032 and RFC 8410 vectors), PEM round trips, generation and verification.
+Build natively (Ed25519 is slow under `daomai run`):
+    daomai build <paths> tests/test_api.tg --release -o test_api.exe
+"""
+
+from asn1 import hex_of, bytes_of_hex, utf8_encode
+from pem import base64_decode, decode_text
+from x509 import *
+
+class Tally:
+    def __init__(self):
+        self.checks = 0
+        self.failures = 0
+
+T: Tally = Tally()
+
+def check(name: str, cond: bool) -> None:
+    T.checks = T.checks + 1
+    if not cond:
+        T.failures = T.failures + 1
+        print("FAIL " + name)
+
+def seed_of(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(32):
+        out.append((i * 5 + n) % 256)
+    return out
+
+def host_cert(dns: list[str], ips: list[str]) -> Certificate:
+    p: CertParams = CertParams(["CN", "x"], 0, 4000000000)
+    p.dns_names = dns
+    p.ip_addresses = ips
+    return parse_certificate(generate_self_signed(seed_of(9), p))
+
+def main() -> int:
+    # IP text
+    check("ip v4", hex_of(parse_ip("192.0.2.1")) == "c0000201")
+    check("ip v4 leading zero", len(parse_ip("192.0.02.1")) == 0)
+    check("ip v4 range", len(parse_ip("256.0.0.1")) == 0)
+    check("ip v6 loopback", format_ip(parse_ip("::1")) == "::1")
+    check("ip v6 compress", format_ip(parse_ip("2001:0db8:0:0:0:0:0:5")) == "2001:db8::5")
+    check("ip v6 longest run", format_ip(parse_ip("1:0:0:2:0:0:0:3")) == "1:0:0:2::3")
+    check("ip v6 single zero kept", format_ip(parse_ip("1:0:2:3:4:5:6:7")) == "1:0:2:3:4:5:6:7")
+    check("ip v6 all zero", format_ip(parse_ip("::")) == "::")
+    check("ip v6 embedded v4", hex_of(parse_ip("::ffff:1.2.3.4")) == "00000000000000000000ffff01020304")
+    check("ip v6 double ::", len(parse_ip("1::2::3")) == 0)
+    check("ip junk", len(parse_ip("example.com")) == 0)
+
+    # RFC 8032 test 1 and RFC 8410 encodings
+    seed: list[int] = bytes_of_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pub: list[int] = ed25519_public_key(seed)
+    check("rfc8032 public key", hex_of(pub) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    check("rfc8032 signature", hex_of(ed25519_sign(seed, [])) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    rfc8410_key: list[int] = base64_decode("MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC")
+    check("rfc8410 pkcs8 parse", hex_of(parse_ed25519_private_key(rfc8410_key)) == "d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842")
+    check("rfc8410 pkcs8 encode", hex_of(ed25519_private_key_der(parse_ed25519_private_key(rfc8410_key))) == hex_of(rfc8410_key))
+    rfc8410_pub: list[int] = base64_decode("MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=")
+    check("rfc8410 spki encode", hex_of(ed25519_spki(bytes_of_hex("19bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1"))) == hex_of(rfc8410_pub))
+    pem_text: str = ed25519_private_key_pem(seed)
+    check("key pem roundtrip", hex_of(parse_ed25519_private_key_pem(utf8_encode(pem_text))) == hex_of(seed))
+    ok: bool = False
+    try:
+        parse_ed25519_private_key([1, 2, 3])
+    except X509Error as e:
+        ok = True
+    check("bad pkcs8 rejected", ok)
+
+    # names
+    n: list[int] = encode_name(["C", "US", "O", "Acme, Inc.", "CN", " a+b "])
+    c: Certificate = parse_certificate(generate_self_signed(seed_of(1), CertParams(["C", "US", "O", "Acme, Inc.", "CN", " a+b "], 0, 100)))
+    check("name string", name_string(c.subject) == "CN=\\ a\\+b\\ ,O=Acme\\, Inc.,C=US")
+    check("name get", c.subject.common_name() == " a+b " and c.subject.organization() == "Acme, Inc." and c.subject.country() == "US")
+    check("names_equal self", names_equal(c.subject, c.issuer))
+    c2: Certificate = parse_certificate(generate_self_signed(seed_of(1), CertParams(["C", "US", "O", "ACME,   inc.", "CN", "A+B"], 0, 100)))
+    check("names_equal case and space", names_equal(c.subject, c2.subject))
+    c3: Certificate = parse_certificate(generate_self_signed(seed_of(1), CertParams(["C", "US", "O", "Other", "CN", "A+B"], 0, 100)))
+    check("names_equal differs", not names_equal(c.subject, c3.subject))
+
+    # host matching
+    h: Certificate = host_cert(["example.com", "*.wild.example", "Mixed.Case.Example"], ["192.0.2.1", "2001:db8::1"])
+    check("host exact", verify_hostname(h, "example.com"))
+    check("host case", verify_hostname(h, "EXAMPLE.com") and verify_hostname(h, "mixed.case.example"))
+    check("host trailing dot", verify_hostname(h, "example.com."))
+    check("host wildcard", verify_hostname(h, "a.wild.example"))
+    check("host wildcard two labels", not verify_hostname(h, "a.b.wild.example"))
+    check("host wildcard apex", not verify_hostname(h, "wild.example"))
+    check("host other", not verify_hostname(h, "example.org") and not verify_hostname(h, ""))
+    check("host ip", verify_hostname(h, "192.0.2.1") and verify_hostname(h, "[2001:db8::1]") and verify_hostname(h, "2001:DB8:0::1"))
+    check("host ip mismatch", not verify_hostname(h, "192.0.2.2"))
+
+    # generation, PEM and chain
+    lc: LocalTlsCertificate = generate_local_tls_certificate(seed_of(2), ["localhost", "127.0.0.1"], 1700000000, 30)
+    parsed: Certificate = parse_certificate_pem(utf8_encode(lc.cert_pem))
+    check("local tls pem parse", parsed.raw == lc.cert_der)
+    check("local tls sans", len(parsed.dns_names) == 1 and len(parsed.ip_addresses) == 1)
+    check("local tls validity", parsed.not_after - parsed.not_before == 30 * 86400)
+    check("local tls signature", check_signature_from(parsed, parsed) == SIG_OK)
+    check("fingerprint", len(fingerprint_sha256(parsed)) == 64)
+    check("key pem is pkcs8", lc.key_pem.startswith("-----BEGIN PRIV"))
+    two: list[Certificate] = parse_certificates_pem(utf8_encode(lc.cert_pem + lc.cert_pem))
+    check("two certificates", len(two) == 2)
+    ok = False
+    try:
+        parse_certificate_pem(utf8_encode("nothing here"))
+    except X509Error as e2:
+        ok = True
+    check("no pem rejected", ok)
+    r: VerifyResult = verify_chain(parsed, VerifyOptions(1700000100, [parsed], []))
+    check("self trusted", r.ok)
+    r2: VerifyResult = verify_chain(parsed, VerifyOptions(1700000100, [], []))
+    check("untrusted", (not r2.ok) and r2.kind == "unknown_authority")
+    o3: VerifyOptions = VerifyOptions(1700000100, [parsed], [])
+    o3.dns_name = "nope.example"
+    r3: VerifyResult = verify_chain(parsed, o3)
+    check("hostname mismatch", (not r3.ok) and r3.kind == "name_mismatch")
+    r4: VerifyResult = verify_chain(parsed, VerifyOptions(1700000000 + 31 * 86400, [parsed], []))
+    check("expired", (not r4.ok) and r4.kind == "expired")
+    r5: VerifyResult = verify_chain(parsed, VerifyOptions(1699999999, [parsed], []))
+    check("not yet valid", (not r5.ok) and r5.kind == "not_yet_valid")
+
+    # tampered signature
+    bad: list[int] = []
+    for b in lc.cert_der:
+        bad.append(b)
+    bad[len(bad) - 3] = bad[len(bad) - 3] ^ 1
+    bc: Certificate = parse_certificate(bad)
+    check("tampered signature detected", check_signature_from(bc, bc) == SIG_BAD)
+
+    # builder argument errors
+    ok = False
+    try:
+        generate_self_signed(seed_of(3), CertParams([], 0, 10))
+    except X509Error as e3:
+        ok = True
+    check("empty subject without SAN rejected", ok)
+    ok = False
+    try:
+        generate_self_signed(seed_of(3), CertParams(["CN", "x"], 10, 0))
+    except X509Error as e4:
+        ok = True
+    check("not_after before not_before rejected", ok)
+    ok = False
+    try:
+        generate_self_signed([1, 2, 3], CertParams(["CN", "x"], 0, 10))
+    except X509Error as e5:
+        ok = True
+    check("short seed rejected", ok)
+
+    print("api tests: " + str(T.checks) + " checks, " + str(T.failures) + " failures")
+    if T.failures > 0:
+        return 1
+    return 0
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

@@ -1,0 +1,658 @@
+"""X.509 certificate parsing (RFC 5280). The structure and the accept/reject
+rules follow Go's crypto/x509 parser (BSD-3-Clause, see LICENSE-UPSTREAM)."""
+
+from asn1 import parse, Asn1Error, Tlv, read_tlv, children, raw, content, decode_oid, decode_int, decode_integer_bytes, decode_bool, decode_bit_string, decode_octet_string, decode_time, BitString, hex_of, latin1_decode
+from asn1 import TAG_SEQUENCE, TAG_SET, TAG_OID, TAG_INTEGER, TAG_BIT_STRING, TAG_OCTET_STRING, TAG_BOOLEAN, TAG_UTC_TIME, TAG_GENERALIZED_TIME, TAG_NULL
+from ._name import X509Error, Name, parse_name
+from ._oid import OID_EXT_SUBJECT_KEY_ID, OID_EXT_KEY_USAGE, OID_EXT_SUBJECT_ALT_NAME, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_NAME_CONSTRAINTS, OID_EXT_CRL_DISTRIBUTION_POINTS, OID_EXT_CERTIFICATE_POLICIES, OID_EXT_POLICY_MAPPINGS, OID_EXT_AUTHORITY_KEY_ID, OID_EXT_POLICY_CONSTRAINTS, OID_EXT_EXTENDED_KEY_USAGE, OID_EXT_INHIBIT_ANY_POLICY, OID_EXT_AUTHORITY_INFO_ACCESS, OID_AIA_OCSP, OID_AIA_CA_ISSUERS, OID_KEY_EC, OID_KEY_RSA, OID_KEY_ED25519, OID_KEY_X25519, OID_KEY_DSA, OID_CURVE_P256, OID_CURVE_P384, OID_CURVE_P521
+
+class Extension:
+    """One certificate extension: dotted `oid`, the `critical` flag and the
+    extension value (the content of the OCTET STRING, itself DER)."""
+    def __init__(self, oid: str, critical: bool, value: list[int]):
+        self.oid = oid
+        self.critical = critical
+        self.value = value
+
+class IpConstraint:
+    """An iPAddress name constraint: `ip` and `mask` have equal lengths (4 or 16)."""
+    def __init__(self, ip: list[int], mask: list[int]):
+        self.ip = ip
+        self.mask = mask
+
+class Certificate:
+    """A parsed certificate. All byte values are `list[int]`.
+
+    Basic fields: `version` (1, 2 or 3), `serial` (two's complement content
+    bytes of the INTEGER), `serial_hex`, `sig_alg_oid`, `issuer`, `subject`
+    (see Name), `not_before` and `not_after` (Unix seconds), `key_alg_oid`,
+    `key_params_oid` (curve OID of EC keys, else ""), `public_key` (the
+    subjectPublicKey bits), `spki` (DER of SubjectPublicKeyInfo), `signature`,
+    `raw` (whole DER), `tbs` (DER of tbsCertificate), `sig_alg_der` (DER of
+    the AlgorithmIdentifier, with parameters).
+
+    Extensions: `extensions` (all of them), and decoded forms with a
+    `..._present` flag where absence matters: basic constraints (`is_ca`,
+    `max_path_len`, -1 when absent), `key_usage` (bit mask, see KU_*),
+    `ext_key_usage` (OIDs), subject alternative names (`dns_names`, `emails`,
+    `uris`, `ip_addresses` as byte lists), `subject_key_id`, `authority_key_id`,
+    name constraints, `crl_distribution_points`, `ocsp_servers`,
+    `issuing_certificate_urls`, `policies`, and `unhandled_critical`, the
+    critical extensions this parser does not understand."""
+    def __init__(self):
+        self.raw: list[int] = []
+        self.tbs: list[int] = []
+        self.version = 1
+        self.serial: list[int] = []
+        self.serial_hex = ""
+        self.sig_alg_oid = ""
+        self.sig_alg_der: list[int] = []
+        self.issuer = Name([], [])
+        self.subject = Name([], [])
+        self.not_before = 0
+        self.not_after = 0
+        self.spki: list[int] = []
+        self.key_alg_oid = ""
+        self.key_params_oid = ""
+        self.public_key: list[int] = []
+        self.signature: list[int] = []
+        self.extensions: list[Extension] = []
+        self.basic_constraints_present = False
+        self.is_ca = False
+        self.max_path_len = -1
+        self.key_usage_present = False
+        self.key_usage = 0
+        self.ext_key_usage_present = False
+        self.ext_key_usage: list[str] = []
+        self.san_present = False
+        self.dns_names: list[str] = []
+        self.emails: list[str] = []
+        self.uris: list[str] = []
+        self.ip_addresses: list[list[int]] = []
+        self.subject_key_id: list[int] = []
+        self.authority_key_id: list[int] = []
+        self.name_constraints_present = False
+        self.name_constraints_critical = False
+        self.permitted_dns: list[str] = []
+        self.excluded_dns: list[str] = []
+        self.permitted_ips: list[IpConstraint] = []
+        self.excluded_ips: list[IpConstraint] = []
+        self.permitted_emails: list[str] = []
+        self.excluded_emails: list[str] = []
+        self.permitted_uris: list[str] = []
+        self.excluded_uris: list[str] = []
+        self.crl_distribution_points: list[str] = []
+        self.ocsp_servers: list[str] = []
+        self.issuing_certificate_urls: list[str] = []
+        self.policies: list[str] = []
+        self.unhandled_critical: list[str] = []
+
+    def extension(self, oid: str) -> list[int]:
+        """Value bytes of the extension `oid`, or an empty list."""
+        for e in self.extensions:
+            if e.oid == oid:
+                return e.value
+        return []
+
+    def has_extension(self, oid: str) -> bool:
+        for e in self.extensions:
+            if e.oid == oid:
+                return True
+        return False
+
+    def is_self_issued(self) -> bool:
+        """True when issuer and subject are the same name."""
+        return self.issuer.der == self.subject.der
+
+def _ia5_text(data: list[int], t: Tlv) -> str:
+    out: list[str] = []
+    for i in range(t.body, t.end):
+        if data[i] >= 0x80:
+            raise X509Error("x509: malformed IA5String")
+        out.append(chr(data[i]))
+    return "".join(out)
+
+def _read_all(data: list[int], t: Tlv) -> list[Tlv]:
+    try:
+        return children(data, t)
+    except Asn1Error as e:
+        raise X509Error("x509: " + e.msg)
+
+def _single(ev: list[int], what: str) -> Tlv:
+    """The one element of extension value `ev`; anything else is invalid."""
+    try:
+        t: Tlv = read_tlv(ev, 0, len(ev))
+        if t.end != len(ev):
+            raise X509Error("x509: invalid " + what)
+        return t
+    except Asn1Error as e:
+        raise X509Error("x509: invalid " + what)
+
+def _parse_basic_constraints(c: Certificate, ev: list[int]) -> None:
+    t: Tlv = _single(ev, "basic constraints")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid basic constraints")
+    kids: list[Tlv] = _read_all(ev, t)
+    pos: int = 0
+    is_ca: bool = False
+    path: int = -1
+    try:
+        if pos < len(kids) and kids[pos].tag == TAG_BOOLEAN:
+            is_ca = decode_bool(ev, kids[pos])
+            pos = pos + 1
+        if pos < len(kids) and kids[pos].tag == TAG_INTEGER:
+            path = decode_int(ev, kids[pos])
+            if path < 0:
+                raise X509Error("x509: invalid basic constraints")
+            pos = pos + 1
+    except Asn1Error as e:
+        raise X509Error("x509: invalid basic constraints")
+    if pos != len(kids):
+        raise X509Error("x509: invalid basic constraints")
+    c.basic_constraints_present = True
+    c.is_ca = is_ca
+    c.max_path_len = path
+
+def _parse_key_usage(c: Certificate, ev: list[int]) -> None:
+    t: Tlv = _single(ev, "key usage")
+    try:
+        bs: BitString = decode_bit_string(ev, t)
+        usage: int = 0
+        for i in range(9):
+            if bs.bit(i):
+                usage = usage | (1 << i)
+        c.key_usage = usage
+        c.key_usage_present = True
+    except Asn1Error as e:
+        raise X509Error("x509: invalid key usage")
+
+def _parse_eku(c: Certificate, ev: list[int]) -> None:
+    t: Tlv = _single(ev, "extended key usages")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid extended key usages")
+    out: list[str] = []
+    try:
+        for k in _read_all(ev, t):
+            out.append(decode_oid(ev, k))
+    except Asn1Error as e:
+        raise X509Error("x509: invalid extended key usages")
+    c.ext_key_usage = out
+    c.ext_key_usage_present = True
+
+def _parse_general_names_san(c: Certificate, ev: list[int], t: Tlv) -> None:
+    for n in _read_all(ev, t):
+        number: int = n.tag ^ 0x80
+        if (n.tag & 0xC0) != 0x80:
+            raise X509Error("x509: invalid subject alternative name")
+        if n.tag == 0x81:
+            c.emails.append(_ia5_text(ev, n))
+        elif n.tag == 0x82:
+            c.dns_names.append(_ia5_text(ev, n))
+        elif n.tag == 0x86:
+            c.uris.append(_ia5_text(ev, n))
+        elif n.tag == 0x87:
+            ln: int = n.end - n.body
+            if ln != 4 and ln != 16:
+                raise X509Error("x509: cannot parse IP address of length " + str(ln))
+            if ln == 16:
+                mapped: bool = True
+                for i in range(10):
+                    if ev[n.body + i] != 0:
+                        mapped = False
+                if mapped and ev[n.body + 10] == 255 and ev[n.body + 11] == 255:
+                    raise X509Error("x509: SAN iPAddress contains IPv4-mapped IPv6 address")
+            c.ip_addresses.append(ev[n.body:n.end])
+
+def _parse_san(c: Certificate, ev: list[int]) -> bool:
+    """Returns True when the extension carried no name this parser keeps."""
+    t: Tlv = _single(ev, "subject alternative names")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid subject alternative names")
+    c.dns_names = []
+    c.emails = []
+    c.uris = []
+    c.ip_addresses = []
+    _parse_general_names_san(c, ev, t)
+    c.san_present = True
+    return len(c.dns_names) == 0 and len(c.emails) == 0 and len(c.uris) == 0 and len(c.ip_addresses) == 0
+
+def _valid_mask(mask: list[int]) -> bool:
+    seen_zero: bool = False
+    for b in mask:
+        if seen_zero:
+            if b != 0:
+                return False
+            continue
+        if b == 0 or b == 0x80 or b == 0xC0 or b == 0xE0 or b == 0xF0 or b == 0xF8 or b == 0xFC or b == 0xFE:
+            seen_zero = True
+        elif b != 0xFF:
+            return False
+    return True
+
+def _parse_subtrees(ev: list[int], t: Tlv, dns: list[str], ips: list[IpConstraint], emails: list[str], uris: list[str]) -> bool:
+    """Reads one GeneralSubtrees; returns True if an unsupported name type occurred."""
+    unhandled: bool = False
+    for st in _read_all(ev, t):
+        if st.tag != TAG_SEQUENCE:
+            raise X509Error("x509: invalid NameConstraints extension")
+        parts: list[Tlv] = _read_all(ev, st)
+        if len(parts) < 1:
+            raise X509Error("x509: invalid NameConstraints extension")
+        v: Tlv = parts[0]
+        if v.tag == 0x82:
+            dns.append(_ia5_text(ev, v))
+        elif v.tag == 0x87:
+            ln: int = v.end - v.body
+            if ln != 8 and ln != 32:
+                raise X509Error("x509: IP constraint contained value of length " + str(ln))
+            half: int = ln // 2
+            ip: list[int] = ev[v.body:v.body + half]
+            mask: list[int] = ev[v.body + half:v.end]
+            if not _valid_mask(mask):
+                raise X509Error("x509: IP constraint contained invalid mask")
+            ips.append(IpConstraint(ip, mask))
+        elif v.tag == 0x81:
+            emails.append(_ia5_text(ev, v))
+        elif v.tag == 0x86:
+            uris.append(_ia5_text(ev, v))
+        else:
+            unhandled = True
+    return unhandled
+
+def _parse_name_constraints(c: Certificate, e: Extension) -> bool:
+    ev: list[int] = e.value
+    t: Tlv = _single(ev, "NameConstraints extension")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid NameConstraints extension")
+    kids: list[Tlv] = _read_all(ev, t)
+    unhandled: bool = False
+    seen_permitted: bool = False
+    seen_excluded: bool = False
+    nonempty: bool = False
+    for k in kids:
+        if k.tag == 0xA0 and not seen_permitted and not seen_excluded:
+            seen_permitted = True
+            if k.end > k.body:
+                nonempty = True
+            if _parse_subtrees(ev, k, c.permitted_dns, c.permitted_ips, c.permitted_emails, c.permitted_uris):
+                unhandled = True
+        elif k.tag == 0xA1 and not seen_excluded:
+            seen_excluded = True
+            if k.end > k.body:
+                nonempty = True
+            if _parse_subtrees(ev, k, c.excluded_dns, c.excluded_ips, c.excluded_emails, c.excluded_uris):
+                unhandled = True
+        else:
+            raise X509Error("x509: invalid NameConstraints extension")
+    if (not seen_permitted and not seen_excluded) or not nonempty:
+        raise X509Error("x509: empty name constraints extension")
+    c.name_constraints_present = True
+    c.name_constraints_critical = e.critical
+    return unhandled
+
+def _parse_crl_dps(c: Certificate, ev: list[int]) -> None:
+    t: Tlv = _single(ev, "CRL distribution points")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid CRL distribution points")
+    for dp in _read_all(ev, t):
+        if dp.tag != TAG_SEQUENCE:
+            raise X509Error("x509: invalid CRL distribution point")
+        parts: list[Tlv] = _read_all(ev, dp)
+        if len(parts) == 0 or parts[0].tag != 0xA0:
+            continue
+        inner: list[Tlv] = _read_all(ev, parts[0])
+        if len(inner) == 0:
+            raise X509Error("x509: invalid CRL distribution point")
+        if inner[0].tag != 0xA0:
+            raise X509Error("x509: invalid CRL distribution point")
+        for gn in _read_all(ev, inner[0]):
+            if gn.tag != 0x86:
+                break
+            c.crl_distribution_points.append(_lenient_text(ev, gn))
+
+def _parse_aia(c: Certificate, ev: list[int]) -> None:
+    t: Tlv = _single(ev, "authority info access")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid authority info access")
+    try:
+        for ad in _read_all(ev, t):
+            if ad.tag != TAG_SEQUENCE:
+                raise X509Error("x509: invalid authority info access")
+            parts: list[Tlv] = _read_all(ev, ad)
+            if len(parts) < 1 or parts[0].tag != TAG_OID:
+                raise X509Error("x509: invalid authority info access")
+            method: str = decode_oid(ev, parts[0])
+            if len(parts) < 2 or parts[1].tag != 0x86:
+                continue
+            loc: str = _lenient_text(ev, parts[1])
+            if method == OID_AIA_OCSP:
+                c.ocsp_servers.append(loc)
+            elif method == OID_AIA_CA_ISSUERS:
+                c.issuing_certificate_urls.append(loc)
+    except Asn1Error as e:
+        raise X509Error("x509: invalid authority info access")
+
+def _parse_policies(c: Certificate, ev: list[int]) -> None:
+    t: Tlv = _single(ev, "certificate policies")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid certificate policies")
+    out: list[str] = []
+    try:
+        for pi in _read_all(ev, t):
+            if pi.tag != TAG_SEQUENCE:
+                raise X509Error("x509: invalid certificate policies")
+            parts: list[Tlv] = _read_all(ev, pi)
+            if len(parts) < 1 or parts[0].tag != TAG_OID:
+                raise X509Error("x509: invalid certificate policies")
+            oid: str = decode_oid(ev, parts[0])
+            if oid in out:
+                raise X509Error("x509: invalid certificate policies")
+            out.append(oid)
+    except Asn1Error as e:
+        raise X509Error("x509: invalid certificate policies")
+    c.policies = out
+
+def _parse_authority_key_id(c: Certificate, e: Extension) -> None:
+    if e.critical:
+        raise X509Error("x509: authority key identifier incorrectly marked critical")
+    ev: list[int] = e.value
+    t: Tlv = _single(ev, "authority key identifier")
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid authority key identifier")
+    kids: list[Tlv] = _read_all(ev, t)
+    if len(kids) > 0 and kids[0].tag == 0x80:
+        c.authority_key_id = ev[kids[0].body:kids[0].end]
+
+def _process_extensions(c: Certificate) -> None:
+    for e in c.extensions:
+        unhandled: bool = False
+        oid: str = e.oid
+        ev: list[int] = e.value
+        if oid == OID_EXT_KEY_USAGE:
+            _parse_key_usage(c, ev)
+        elif oid == OID_EXT_BASIC_CONSTRAINTS:
+            _parse_basic_constraints(c, ev)
+        elif oid == OID_EXT_SUBJECT_ALT_NAME:
+            if _parse_san(c, ev):
+                unhandled = True
+        elif oid == OID_EXT_NAME_CONSTRAINTS:
+            unhandled = _parse_name_constraints(c, e)
+        elif oid == OID_EXT_CRL_DISTRIBUTION_POINTS:
+            _parse_crl_dps(c, ev)
+        elif oid == OID_EXT_AUTHORITY_KEY_ID:
+            _parse_authority_key_id(c, e)
+        elif oid == OID_EXT_POLICY_CONSTRAINTS:
+            t: Tlv = _single(ev, "policy constraints extension")
+            if t.tag != TAG_SEQUENCE:
+                raise X509Error("x509: invalid policy constraints extension")
+            for k in _read_all(ev, t):
+                if k.tag != 0x80 and k.tag != 0x81:
+                    raise X509Error("x509: invalid policy constraints extension")
+                if k.end - k.body < 1 or k.end - k.body > 8:
+                    raise X509Error("x509: invalid policy constraints extension")
+        elif oid == OID_EXT_EXTENDED_KEY_USAGE:
+            _parse_eku(c, ev)
+        elif oid == OID_EXT_SUBJECT_KEY_ID:
+            if e.critical:
+                raise X509Error("x509: subject key identifier incorrectly marked critical")
+            t2: Tlv = _single(ev, "subject key identifier")
+            if t2.tag != TAG_OCTET_STRING:
+                raise X509Error("x509: invalid subject key identifier")
+            c.subject_key_id = ev[t2.body:t2.end]
+        elif oid == OID_EXT_CERTIFICATE_POLICIES:
+            _parse_policies(c, ev)
+        elif oid == OID_EXT_POLICY_MAPPINGS:
+            t3: Tlv = _single(ev, "policy mappings extension")
+            if t3.tag != TAG_SEQUENCE:
+                raise X509Error("x509: invalid policy mappings extension")
+            for m in _read_all(ev, t3):
+                if m.tag != TAG_SEQUENCE:
+                    raise X509Error("x509: invalid policy mappings extension")
+                pm: list[Tlv] = _read_all(ev, m)
+                if len(pm) != 2 or pm[0].tag != TAG_OID or pm[1].tag != TAG_OID:
+                    raise X509Error("x509: invalid policy mappings extension")
+        elif oid == OID_EXT_INHIBIT_ANY_POLICY:
+            t4: Tlv = _single(ev, "inhibit any policy extension")
+            if t4.tag != TAG_INTEGER:
+                raise X509Error("x509: invalid inhibit any policy extension")
+            try:
+                decode_int(ev, t4)
+            except Asn1Error as err:
+                raise X509Error("x509: invalid inhibit any policy extension")
+        elif oid == OID_EXT_AUTHORITY_INFO_ACCESS:
+            if e.critical:
+                raise X509Error("x509: authority info access incorrectly marked critical")
+            _parse_aia(c, ev)
+        else:
+            unhandled = True
+        if e.critical and unhandled:
+            c.unhandled_critical.append(oid)
+
+def _lenient_text(data: list[int], t: Tlv) -> str:
+    """Bytes as text without an alphabet check (Go does not check URLs in
+    CRL distribution points and authority information access either)."""
+    return latin1_decode(data[t.body:t.end])
+
+def _positive_integer(data: list[int], t: Tlv) -> bool:
+    """True when the INTEGER `t` is positive; raises Asn1Error if malformed."""
+    b: list[int] = decode_integer_bytes(data, t)
+    if b[0] >= 0x80:
+        return False
+    for x in b:
+        if x != 0:
+            return True
+    return False
+
+def _check_public_key(der: list[int], alg: str, ai: list[Tlv], key: list[int]) -> None:
+    """Structural checks of well known public key types, as Go does when it
+    parses a certificate. It does not test that an EC point lies on its curve
+    (that needs big number arithmetic Tigr does not have yet)."""
+    has_params: bool = len(ai) == 2
+    if alg == OID_KEY_RSA:
+        if not has_params or ai[1].tag != TAG_NULL or ai[1].end != ai[1].body:
+            raise X509Error("x509: RSA key missing NULL parameters")
+        try:
+            t: Tlv = parse(key)
+            if t.tag != TAG_SEQUENCE:
+                raise X509Error("x509: invalid RSA public key")
+            k: list[Tlv] = children(key, t)
+            if len(k) < 1 or k[0].tag != TAG_INTEGER:
+                raise X509Error("x509: invalid RSA modulus")
+            if len(k) < 2 or k[1].tag != TAG_INTEGER:
+                raise X509Error("x509: invalid RSA public exponent")
+            if len(k) != 2:
+                raise X509Error("x509: invalid RSA public key")
+            if not _positive_integer(key, k[0]):
+                raise X509Error("x509: RSA modulus is not a positive number")
+            if decode_int(key, k[1]) <= 0:
+                raise X509Error("x509: RSA public exponent is not a positive number")
+        except Asn1Error as e:
+            raise X509Error("x509: invalid RSA public key")
+    elif alg == OID_KEY_EC:
+        if not has_params or ai[1].tag != TAG_OID:
+            raise X509Error("x509: invalid ECDSA parameters")
+        curve: str = decode_oid(der, ai[1])
+        size: int = 0
+        if curve == OID_CURVE_P256:
+            size = 32
+        elif curve == OID_CURVE_P384:
+            size = 48
+        elif curve == OID_CURVE_P521:
+            size = 66
+        else:
+            raise X509Error("x509: unsupported elliptic curve")
+        if len(key) != 1 + 2 * size or key[0] != 4:
+            raise X509Error("x509: invalid elliptic curve public key")
+    elif alg == OID_KEY_ED25519 or alg == OID_KEY_X25519:
+        if has_params:
+            raise X509Error("x509: key encoded with illegal parameters")
+        if len(key) != 32:
+            raise X509Error("x509: wrong public key size")
+    elif alg == OID_KEY_DSA:
+        try:
+            kt: Tlv = parse(key)
+            if kt.tag != TAG_INTEGER or not _positive_integer(key, kt):
+                raise X509Error("x509: invalid DSA public key")
+            if not has_params or ai[1].tag != TAG_SEQUENCE:
+                raise X509Error("x509: invalid DSA parameters")
+            pk: list[Tlv] = children(der, ai[1])
+            if len(pk) < 3:
+                raise X509Error("x509: invalid DSA parameters")
+            for i in range(3):
+                if pk[i].tag != TAG_INTEGER or not _positive_integer(der, pk[i]):
+                    raise X509Error("x509: zero or negative DSA parameter")
+        except Asn1Error as e:
+            raise X509Error("x509: invalid DSA public key")
+
+def _parse_alg_id(data: list[int], t: Tlv) -> list[Tlv]:
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed algorithm identifier")
+    kids: list[Tlv] = _read_all(data, t)
+    if len(kids) < 1 or kids[0].tag != TAG_OID or len(kids) > 2:
+        raise X509Error("x509: malformed algorithm identifier")
+    return kids
+
+def parse_certificate(der: list[int]) -> Certificate:
+    """Parse one DER certificate occupying all of `der`. Raises X509Error
+    for malformed input, trailing data, duplicate extensions, negative serial
+    numbers, version above 3, and structurally invalid known extensions."""
+    c: Certificate = Certificate()
+    try:
+        return _parse_certificate(der, c)
+    except Asn1Error as e:
+        raise X509Error("x509: " + e.msg)
+
+def _parse_certificate(der: list[int], c: Certificate) -> Certificate:
+    outer: Tlv = read_tlv(der, 0, len(der))
+    if outer.tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed certificate")
+    if outer.end != len(der):
+        raise X509Error("x509: trailing data")
+    c.raw = der
+    top: list[Tlv] = children(der, outer)
+    if len(top) != 3:
+        raise X509Error("x509: malformed certificate")
+    tbs: Tlv = top[0]
+    if tbs.tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed tbs certificate")
+    c.tbs = raw(der, tbs)
+    f: list[Tlv] = children(der, tbs)
+    n: int = len(f)
+    i: int = 0
+    # version
+    if i < n and f[i].tag == 0xA0:
+        vt: list[Tlv] = children(der, f[i])
+        if len(vt) != 1 or vt[0].tag != TAG_INTEGER:
+            raise X509Error("x509: malformed version")
+        v: int = decode_int(der, vt[0])
+        if v < 0:
+            raise X509Error("x509: malformed version")
+        c.version = v + 1
+        if c.version > 3:
+            raise X509Error("x509: invalid version")
+        i = i + 1
+    else:
+        c.version = 1
+    # serial
+    if i >= n or f[i].tag != TAG_INTEGER:
+        raise X509Error("x509: malformed serial number")
+    c.serial = decode_integer_bytes(der, f[i])
+    if c.serial[0] >= 0x80:
+        raise X509Error("x509: negative serial number")
+    c.serial_hex = hex_of(c.serial)
+    i = i + 1
+    # signature algorithm
+    if i >= n or f[i].tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed signature algorithm identifier")
+    inner_alg: list[Tlv] = _parse_alg_id(der, f[i])
+    c.sig_alg_oid = decode_oid(der, inner_alg[0])
+    c.sig_alg_der = raw(der, f[i])
+    outer_alg: Tlv = top[1]
+    if outer_alg.tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed algorithm identifier")
+    if raw(der, outer_alg) != c.sig_alg_der:
+        raise X509Error("x509: inner and outer signature algorithm identifiers don't match")
+    i = i + 1
+    # issuer
+    if i >= n or f[i].tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed issuer")
+    c.issuer = parse_name(der, f[i])
+    i = i + 1
+    # validity
+    if i >= n or f[i].tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed validity")
+    val: list[Tlv] = children(der, f[i])
+    if len(val) != 2:
+        raise X509Error("x509: malformed validity")
+    for vt2 in val:
+        if vt2.tag != TAG_UTC_TIME and vt2.tag != TAG_GENERALIZED_TIME:
+            raise X509Error("x509: unsupported time format")
+    c.not_before = decode_time(der, val[0])
+    c.not_after = decode_time(der, val[1])
+    i = i + 1
+    # subject
+    if i >= n or f[i].tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed issuer")
+    c.subject = parse_name(der, f[i])
+    i = i + 1
+    # subjectPublicKeyInfo
+    if i >= n or f[i].tag != TAG_SEQUENCE:
+        raise X509Error("x509: malformed spki")
+    c.spki = raw(der, f[i])
+    sp: list[Tlv] = children(der, f[i])
+    if len(sp) != 2:
+        raise X509Error("x509: malformed spki")
+    key_alg: list[Tlv] = _parse_alg_id(der, sp[0])
+    c.key_alg_oid = decode_oid(der, key_alg[0])
+    if len(key_alg) == 2 and key_alg[1].tag == TAG_OID:
+        c.key_params_oid = decode_oid(der, key_alg[1])
+    if sp[1].tag != TAG_BIT_STRING:
+        raise X509Error("x509: malformed subjectPublicKey")
+    bits: BitString = decode_bit_string(der, sp[1])
+    if bits.unused != 0:
+        raise X509Error("x509: malformed subjectPublicKey")
+    c.public_key = bits.data
+    _check_public_key(der, c.key_alg_oid, key_alg, c.public_key)
+    i = i + 1
+    # unique identifiers and extensions
+    if c.version > 1:
+        if i < n and f[i].tag == 0x81:
+            i = i + 1
+        if i < n and f[i].tag == 0x82:
+            i = i + 1
+        if c.version == 3 and i < n and f[i].tag == 0xA3:
+            ext_wrap: list[Tlv] = children(der, f[i])
+            if len(ext_wrap) != 1 or ext_wrap[0].tag != TAG_SEQUENCE:
+                raise X509Error("x509: malformed extensions")
+            seen: list[str] = []
+            for et in children(der, ext_wrap[0]):
+                if et.tag != TAG_SEQUENCE:
+                    raise X509Error("x509: malformed extension")
+                parts: list[Tlv] = children(der, et)
+                p: int = 0
+                if len(parts) < 2 or parts[0].tag != TAG_OID:
+                    raise X509Error("x509: malformed extension OID field")
+                eoid: str = decode_oid(der, parts[0])
+                critical: bool = False
+                p = 1
+                if parts[p].tag == TAG_BOOLEAN:
+                    critical = decode_bool(der, parts[p])
+                    p = p + 1
+                if p != len(parts) - 1 or parts[p].tag != TAG_OCTET_STRING:
+                    raise X509Error("x509: malformed extension value field")
+                if eoid in seen:
+                    raise X509Error("x509: certificate contains duplicate extension with OID \"" + eoid + "\"")
+                seen.append(eoid)
+                c.extensions.append(Extension(eoid, critical, content(der, parts[p])))
+            i = i + 1
+            _process_extensions(c)
+    if i != n:
+        raise X509Error("x509: malformed tbs certificate")
+    # signature
+    if top[2].tag != TAG_BIT_STRING:
+        raise X509Error("x509: malformed signature")
+    sig: BitString = decode_bit_string(der, top[2])
+    if sig.unused != 0:
+        raise X509Error("x509: malformed signature")
+    c.signature = sig.data
+    return c

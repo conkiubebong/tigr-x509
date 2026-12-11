@@ -1,0 +1,232 @@
+"""Certificate generation with Ed25519 keys (RFC 5280, RFC 8410).
+
+Typical uses: a self-signed certificate for a local TLS endpoint
+(`generate_local_tls_certificate`), or a small private CA that signs
+leaf certificates (`generate_self_signed` with `is_ca = True`, then
+`issue_certificate`). Keys come from the caller as 32 byte seeds; this module
+has no random source, so take the seed from a cryptographic generator."""
+
+from asn1 import Asn1Error, encode_sequence, encode_oid, encode_int, encode_integer_unsigned, encode_bool, encode_octet_string, encode_bit_string_from_bits, encode_explicit, encode_implicit, encode_time, encode_tlv, concat, hex_of, bytes_of_hex
+from asn1 import TAG_SEQUENCE
+from pem import Block, encode
+from sha256 import sha256
+from ._name import X509Error, Name, encode_name
+from ._cert import Certificate, parse_certificate
+from ._key import ed25519_public_key, ed25519_sign, ed25519_spki, ed25519_private_key_pem
+from ._ip import parse_ip, format_ip
+from ._oid import OID_SIG_ED25519, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_KEY_USAGE, OID_EXT_EXTENDED_KEY_USAGE, OID_EXT_SUBJECT_ALT_NAME, OID_EXT_SUBJECT_KEY_ID, OID_EXT_AUTHORITY_KEY_ID, OID_EXT_NAME_CONSTRAINTS, OID_EKU_SERVER_AUTH, OID_EKU_CLIENT_AUTH, KU_DIGITAL_SIGNATURE, KU_CERT_SIGN, KU_CRL_SIGN
+
+class CertParams:
+    """What to put in a certificate. `subject` is a flat list
+    [key, value, key, value, ...] (see `encode_name`; may be empty when
+    `dns_names`/`ip_addresses` are given, which makes the SAN extension
+    critical). Times are Unix seconds. Optional lists left empty are omitted.
+
+    `serial` (big-endian magnitude bytes) defaults to 16 bytes derived from the
+    public key and `not_before`. `key_usage` is a KU_* mask, -1 picks
+    keyCertSign+cRLSign for a CA and digitalSignature otherwise. `ext_key_usage`
+    is a list of OIDs; empty gives a CA none and a leaf serverAuth and
+    clientAuth. `ip_addresses` and the name constraint IP entries are text
+    ("::1", "10.0.0.0/8")."""
+    def __init__(self, subject: list[str], not_before: int, not_after: int):
+        self.subject = subject
+        self.not_before = not_before
+        self.not_after = not_after
+        self.serial: list[int] = []
+        self.dns_names: list[str] = []
+        self.ip_addresses: list[str] = []
+        self.emails: list[str] = []
+        self.uris: list[str] = []
+        self.is_ca = False
+        self.path_len = -1
+        self.key_usage = -1
+        self.ext_key_usage: list[str] = []
+        self.permitted_dns: list[str] = []
+        self.excluded_dns: list[str] = []
+        self.permitted_ips: list[str] = []
+        self.excluded_ips: list[str] = []
+
+class LocalTlsCertificate:
+    """A self-signed certificate and its key: `cert_der`, `cert_pem` and the
+    PKCS#8 `key_pem` (secret), `seed` and the 32 byte `public_key`."""
+    def __init__(self, cert_der: list[int], cert_pem: str, key_pem: str, seed: list[int], public_key: list[int]):
+        self.cert_der = cert_der
+        self.cert_pem = cert_pem
+        self.key_pem = key_pem
+        self.seed = seed
+        self.public_key = public_key
+
+def _ext(oid: str, critical: bool, value: list[int]) -> list[int]:
+    parts: list[list[int]] = [encode_oid(oid)]
+    if critical:
+        parts.append(encode_bool(True))
+    parts.append(encode_octet_string(value))
+    return encode_sequence(parts)
+
+def _cidr(text: str) -> list[int]:
+    """ip bytes followed by mask bytes of "a.b.c.d/n" or an IPv6 CIDR."""
+    pos: int = text.find("/")
+    if pos < 0:
+        raise X509Error("x509: expected an address with /prefix: " + text)
+    ip: list[int] = parse_ip(text[0:pos])
+    if len(ip) == 0:
+        raise X509Error("x509: invalid address in constraint: " + text)
+    bits: int = int(text[pos + 1:])
+    if bits < 0 or bits > len(ip) * 8:
+        raise X509Error("x509: invalid prefix length in constraint: " + text)
+    out: list[int] = []
+    for b in ip:
+        out.append(b)
+    for i in range(len(ip)):
+        rem: int = bits - i * 8
+        m: int = 0
+        if rem >= 8:
+            m = 255
+        elif rem > 0:
+            m = (255 << (8 - rem)) & 255
+        out.append(m)
+    return out
+
+def _subtrees(tag: int, dns: list[str], ips: list[str]) -> list[int]:
+    items: list[list[int]] = []
+    for d in dns:
+        items.append(encode_sequence([encode_implicit(2, False, _ascii(d))]))
+    for c in ips:
+        items.append(encode_sequence([encode_implicit(7, False, _cidr(c))]))
+    return encode_implicit(tag, True, concat(items))
+
+def _ascii(s: str) -> list[int]:
+    out: list[int] = []
+    for i in range(len(s)):
+        c: int = ord(s[i])
+        if c >= 128:
+            raise X509Error("x509: non-ASCII character in a dNSName, rfc822Name or URI; use the punycode form")
+        out.append(c)
+    return out
+
+def _key_id(public_key: list[int]) -> list[int]:
+    """Subject key identifier: the leftmost 160 bits of the SHA-256 of the key
+    (RFC 7093 method 1)."""
+    return sha256(public_key)[0:20]
+
+def _default_serial(public_key: list[int], not_before: int) -> list[int]:
+    seed: list[int] = []
+    for b in public_key:
+        seed.append(b)
+    nb: int = not_before
+    for i in range(8):
+        seed.append(nb & 255)
+        nb = nb >> 8
+    d: list[int] = sha256(seed)[0:16]
+    d[0] = d[0] & 0x7F
+    if d[0] == 0:
+        d[0] = 1
+    return d
+
+def _extensions(p: CertParams, public_key: list[int], authority_key_id: list[int]) -> list[int]:
+    exts: list[list[int]] = []
+    if p.is_ca:
+        bc: list[list[int]] = [encode_bool(True)]
+        if p.path_len >= 0:
+            bc.append(encode_int(p.path_len))
+        exts.append(_ext(OID_EXT_BASIC_CONSTRAINTS, True, encode_sequence(bc)))
+    else:
+        exts.append(_ext(OID_EXT_BASIC_CONSTRAINTS, False, encode_sequence([])))
+    ku: int = p.key_usage
+    if ku < 0:
+        if p.is_ca:
+            ku = KU_CERT_SIGN | KU_CRL_SIGN
+        else:
+            ku = KU_DIGITAL_SIGNATURE
+    bits: list[bool] = []
+    for i in range(9):
+        bits.append((ku >> i) & 1 == 1)
+    exts.append(_ext(OID_EXT_KEY_USAGE, True, encode_bit_string_from_bits(bits)))
+    ekus: list[str] = p.ext_key_usage
+    if len(ekus) == 0 and not p.is_ca:
+        ekus = [OID_EKU_SERVER_AUTH, OID_EKU_CLIENT_AUTH]
+    if len(ekus) > 0:
+        oids: list[list[int]] = []
+        for e in ekus:
+            oids.append(encode_oid(e))
+        exts.append(_ext(OID_EXT_EXTENDED_KEY_USAGE, False, encode_sequence(oids)))
+    names: list[list[int]] = []
+    for d in p.dns_names:
+        names.append(encode_implicit(2, False, _ascii(d)))
+    for m in p.emails:
+        names.append(encode_implicit(1, False, _ascii(m)))
+    for u in p.uris:
+        names.append(encode_implicit(6, False, _ascii(u)))
+    for a in p.ip_addresses:
+        ip: list[int] = parse_ip(a)
+        if len(ip) == 0:
+            raise X509Error("x509: invalid IP address " + a)
+        names.append(encode_implicit(7, False, ip))
+    if len(names) > 0:
+        exts.append(_ext(OID_EXT_SUBJECT_ALT_NAME, len(p.subject) == 0, encode_sequence(names)))
+    elif len(p.subject) == 0:
+        raise X509Error("x509: a certificate needs a subject or at least one subject alternative name")
+    exts.append(_ext(OID_EXT_SUBJECT_KEY_ID, False, encode_octet_string(_key_id(public_key))))
+    if len(authority_key_id) > 0:
+        exts.append(_ext(OID_EXT_AUTHORITY_KEY_ID, False, encode_sequence([encode_implicit(0, False, authority_key_id)])))
+    if len(p.permitted_dns) + len(p.excluded_dns) + len(p.permitted_ips) + len(p.excluded_ips) > 0:
+        nc: list[list[int]] = []
+        if len(p.permitted_dns) + len(p.permitted_ips) > 0:
+            nc.append(_subtrees(0, p.permitted_dns, p.permitted_ips))
+        if len(p.excluded_dns) + len(p.excluded_ips) > 0:
+            nc.append(_subtrees(1, p.excluded_dns, p.excluded_ips))
+        exts.append(_ext(OID_EXT_NAME_CONSTRAINTS, True, encode_sequence(nc)))
+    return encode_explicit(3, encode_sequence(exts))
+
+def issue_certificate(p: CertParams, subject_public_key: list[int], issuer_name_der: list[int], issuer_seed: list[int], issuer_key_id: list[int]) -> list[int]:
+    """DER certificate for `subject_public_key` signed by the Ed25519 key
+    `issuer_seed`. `issuer_name_der` is the DER Name of the issuer (use
+    `ca.subject.der` of a parsed CA certificate) and `issuer_key_id` its
+    subject key identifier (`ca.subject_key_id`, may be empty). Raises
+    X509Error for invalid parameters."""
+    if len(subject_public_key) != 32:
+        raise X509Error("x509: an Ed25519 public key is 32 bytes")
+    if p.not_after < p.not_before:
+        raise X509Error("x509: not_after is before not_before")
+    try:
+        serial: list[int] = p.serial
+        if len(serial) == 0:
+            serial = _default_serial(subject_public_key, p.not_before)
+        sig_alg: list[int] = encode_sequence([encode_oid(OID_SIG_ED25519)])
+        subject: list[int] = encode_name(p.subject)
+        tbs_parts: list[list[int]] = [encode_explicit(0, encode_int(2)), encode_integer_unsigned(serial), sig_alg, issuer_name_der, encode_sequence([encode_time(p.not_before), encode_time(p.not_after)]), subject, ed25519_spki(subject_public_key), _extensions(p, subject_public_key, issuer_key_id)]
+        tbs: list[int] = encode_sequence(tbs_parts)
+        sig: list[int] = ed25519_sign(issuer_seed, tbs)
+        return encode_sequence([tbs, sig_alg, encode_tlv(3, [0] + sig)])
+    except Asn1Error as e:
+        raise X509Error("x509: " + e.msg)
+
+def generate_self_signed(seed: list[int], p: CertParams) -> list[int]:
+    """Self-signed DER certificate for the Ed25519 key with this seed."""
+    pub: list[int] = ed25519_public_key(seed)
+    name: list[int] = encode_name(p.subject)
+    if len(p.subject) == 0:
+        name = encode_sequence([])
+    return issue_certificate(p, pub, name, seed, [])
+
+def certificate_pem(der: list[int]) -> str:
+    """PEM text of a DER certificate."""
+    return encode(Block("CERTIFICATE", [], [], der))
+
+def generate_local_tls_certificate(seed: list[int], hosts: list[str], not_before: int, valid_days: int) -> LocalTlsCertificate:
+    """Self-signed leaf certificate for a local TLS endpoint, the job rcgen's
+    `generate_simple_self_signed` does. Each entry of `hosts` that parses as
+    an IP address becomes an iPAddress SAN, the others dNSName SANs; the
+    subject common name is the first host. Valid for `valid_days` days from
+    `not_before`. The key usages are digitalSignature, with serverAuth and
+    clientAuth. Returns the certificate and the PKCS#8 key as PEM."""
+    if len(hosts) == 0:
+        raise X509Error("x509: give at least one host name or address")
+    p: CertParams = CertParams(["CN", hosts[0]], not_before, not_before + valid_days * 86400)
+    for h in hosts:
+        if len(parse_ip(h)) > 0:
+            p.ip_addresses.append(h)
+        else:
+            p.dns_names.append(h)
+    der: list[int] = generate_self_signed(seed, p)
+    return LocalTlsCertificate(der, certificate_pem(der), ed25519_private_key_pem(seed), seed, ed25519_public_key(seed))

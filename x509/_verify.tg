@@ -1,0 +1,385 @@
+"""Hostname matching and certificate chain verification.
+
+The rules follow RFC 5280 section 6 and the behavior of Go's
+crypto/x509 Verify (BSD-3-Clause) and rustls-webpki: validity period,
+issuer/subject linkage, signatures, basicConstraints (CA flag, pathLen),
+keyUsage keyCertSign, name constraints (dNSName, iPAddress, rfc822Name,
+URI host), extended key usage, and unhandled critical extensions.
+"""
+
+from ._name import X509Error, names_equal
+from ._cert import Certificate, IpConstraint
+from ._key import check_signature_from, SIG_OK, SIG_BAD, SIG_UNSUPPORTED
+from ._oid import OID_EKU_ANY, OID_EKU_SERVER_AUTH, KU_CERT_SIGN
+from ._ip import parse_ip, ip_in_network
+
+def _lower_ascii(s: str) -> str:
+    out: list[str] = []
+    for i in range(len(s)):
+        c: int = ord(s[i])
+        if c >= 65 and c <= 90:
+            out.append(chr(c + 32))
+        else:
+            out.append(s[i])
+    return "".join(out)
+
+def _valid_hostname_part(s: str, wildcard_ok: bool) -> bool:
+    """RFC 6125 style check of a dotted name: labels of letters, digits,
+    hyphen and underscore; a '*' only as the complete first label of a
+    pattern."""
+    if len(s) == 0:
+        return False
+    labels: list[str] = s.split(".")
+    for i in range(len(labels)):
+        lab: str = labels[i]
+        if len(lab) == 0:
+            return False
+        if i == 0 and wildcard_ok and lab == "*":
+            continue
+        for k in range(len(lab)):
+            c: int = ord(lab[k])
+            ok: bool = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 95
+            if not ok:
+                return False
+        if lab[0] == "-" or lab[len(lab) - 1] == "-":
+            return False
+    return True
+
+def _match_hostnames(pattern: str, host: str) -> bool:
+    p: str = _lower_ascii(pattern)
+    h: str = _lower_ascii(host)
+    if len(h) > 0 and h[len(h) - 1] == ".":
+        h = h[0:len(h) - 1]
+    if len(p) == 0 or len(h) == 0:
+        return False
+    pp: list[str] = p.split(".")
+    hp: list[str] = h.split(".")
+    if len(pp) != len(hp):
+        return False
+    for i in range(len(pp)):
+        if i == 0 and pp[i] == "*":
+            continue
+        if pp[i] != hp[i]:
+            return False
+    return True
+
+def verify_hostname(cert: Certificate, host: str) -> bool:
+    """True when `cert` is valid for `host`, a DNS name or an IP address
+    (IPv6 may be in brackets). Only subject alternative names are used, never
+    the common name (RFC 6125). A wildcard matches exactly one label and only
+    as the whole leftmost label of a SAN dNSName."""
+    name: str = host
+    if len(name) >= 2 and name[0] == "[" and name[len(name) - 1] == "]":
+        name = name[1:len(name) - 1]
+    ip: list[int] = parse_ip(name)
+    if len(ip) > 0:
+        for a in cert.ip_addresses:
+            if a == ip:
+                return True
+        return False
+    candidate: str = _lower_ascii(host)
+    trimmed: str = candidate
+    if len(trimmed) > 0 and trimmed[len(trimmed) - 1] == ".":
+        trimmed = trimmed[0:len(trimmed) - 1]
+    valid_candidate: bool = _valid_hostname_part(trimmed, False)
+    for pattern in cert.dns_names:
+        if valid_candidate and _valid_hostname_part(pattern, True):
+            if _match_hostnames(pattern, candidate):
+                return True
+        else:
+            if len(pattern) > 0 and pattern != "." and len(candidate) > 0 and candidate != "." and _lower_ascii(pattern) == candidate:
+                return True
+    return False
+
+def _match_domain_constraint(domain: str, constraint: str) -> bool:
+    if len(constraint) == 0:
+        return True
+    d: str = _lower_ascii(domain)
+    c: str = _lower_ascii(constraint)
+    must_have_sub: bool = False
+    if c[0] == ".":
+        must_have_sub = True
+        c = c[1:]
+    dl: list[str] = d.split(".")
+    cl: list[str] = c.split(".")
+    if len(dl) < len(cl) or (must_have_sub and len(dl) == len(cl)):
+        return False
+    i: int = 0
+    while i < len(cl):
+        if dl[len(dl) - 1 - i] != cl[len(cl) - 1 - i]:
+            return False
+        i = i + 1
+    return True
+
+def _mailbox_split(s: str) -> list[str]:
+    """[local, domain] of a plain mailbox, or [] when it has no single '@'."""
+    pos: int = s.rfind("@")
+    if pos <= 0 or pos == len(s) - 1:
+        return []
+    return [s[0:pos], s[pos + 1:]]
+
+def _uri_host(uri: str) -> str:
+    pos: int = uri.find("://")
+    if pos < 0:
+        return ""
+    rest: str = uri[pos + 3:]
+    end: int = len(rest)
+    for i in range(len(rest)):
+        ch: str = rest[i]
+        if ch == "/" or ch == "?" or ch == "#":
+            end = i
+            break
+    auth: str = rest[0:end]
+    at: int = auth.rfind("@")
+    if at >= 0:
+        auth = auth[at + 1:]
+    if len(auth) > 0 and auth[0] == "[":
+        return auth
+    colon: int = auth.rfind(":")
+    if colon >= 0:
+        auth = auth[0:colon]
+    return auth
+
+def _check_constraints(ca: Certificate, below: Certificate) -> str:
+    """Names of `below` against the name constraints of `ca`; "" when fine,
+    else a message."""
+    if not below.san_present:
+        return ""
+    for name in below.dns_names:
+        if "*" in name and (len(ca.excluded_dns) > 0 or len(ca.permitted_dns) > 0):
+            return "wildcard DNS name " + name + " cannot be checked against name constraints"
+        for ex in ca.excluded_dns:
+            if _match_domain_constraint(name, ex):
+                return "DNS name " + name + " is excluded by a name constraint"
+        if len(ca.permitted_dns) > 0:
+            found: bool = False
+            for pe in ca.permitted_dns:
+                if _match_domain_constraint(name, pe):
+                    found = True
+                    break
+            if not found:
+                return "DNS name " + name + " is not permitted by any name constraint"
+    for ip in below.ip_addresses:
+        for ex2 in ca.excluded_ips:
+            if ip_in_network(ip, ex2.ip, ex2.mask):
+                return "IP address is excluded by a name constraint"
+        if len(ca.permitted_ips) > 0:
+            found2: bool = False
+            for pe2 in ca.permitted_ips:
+                if ip_in_network(ip, pe2.ip, pe2.mask):
+                    found2 = True
+                    break
+            if not found2:
+                return "IP address is not permitted by any name constraint"
+    for mail in below.emails:
+        mb: list[str] = _mailbox_split(mail)
+        if len(mb) == 0:
+            return "email " + mail + " cannot be parsed for name constraints"
+        for ex3 in ca.excluded_emails:
+            if _email_matches(mb, ex3):
+                return "email " + mail + " is excluded by a name constraint"
+        if len(ca.permitted_emails) > 0:
+            found3: bool = False
+            for pe3 in ca.permitted_emails:
+                if _email_matches(mb, pe3):
+                    found3 = True
+                    break
+            if not found3:
+                return "email " + mail + " is not permitted by any name constraint"
+    for uri in below.uris:
+        host: str = _uri_host(uri)
+        if len(host) == 0:
+            return "URI " + uri + " has an empty host"
+        if len(parse_ip(host)) > 0 or host[0] == "[":
+            return "URI " + uri + " has an IP host"
+        for ex4 in ca.excluded_uris:
+            if _match_domain_constraint(host, ex4):
+                return "URI " + uri + " is excluded by a name constraint"
+        if len(ca.permitted_uris) > 0:
+            found4: bool = False
+            for pe4 in ca.permitted_uris:
+                if _match_domain_constraint(host, pe4):
+                    found4 = True
+                    break
+            if not found4:
+                return "URI " + uri + " is not permitted by any name constraint"
+    return ""
+
+def _email_matches(mb: list[str], constraint: str) -> bool:
+    if "@" in constraint:
+        cm: list[str] = _mailbox_split(constraint)
+        if len(cm) == 0:
+            return False
+        return mb[0] == cm[0] and _lower_ascii(mb[1]) == _lower_ascii(cm[1])
+    return _match_domain_constraint(mb[1], constraint)
+
+class VerifyOptions:
+    """Inputs of `verify_chain`.
+
+    `now` is Unix time. `roots` are the trust anchors, `intermediates` the
+    untrusted certificates that may help build the path. `dns_name`, when not
+    empty, must match the leaf (a host name or an IP address). `usages` lists
+    acceptable extended key usage OIDs (any one of them is enough; empty
+    means server authentication; include OID_EKU_ANY to skip the check).
+    `allow_unverified_signatures` accepts links whose signature algorithm
+    Tigr cannot check yet (ECDSA, RSA); leave it False for real decisions.
+    `max_depth` caps the chain length."""
+    def __init__(self, now: int, roots: list[Certificate], intermediates: list[Certificate]):
+        self.now = now
+        self.roots = roots
+        self.intermediates = intermediates
+        self.dns_name = ""
+        self.usages: list[str] = []
+        self.allow_unverified_signatures = False
+        self.max_depth = 16
+
+class VerifyResult:
+    """Outcome of `verify_chain`. On success `chain` runs from the leaf to the
+    trust anchor and `error` is "". On failure `kind` is one of
+    "expired", "not_yet_valid", "name_mismatch", "not_authorized_to_sign",
+    "too_many_intermediates", "incompatible_usage", "name_constraint",
+    "unknown_authority", "bad_signature", "unsupported_signature",
+    "unhandled_critical", and `error` explains it."""
+    def __init__(self, ok: bool, chain: list[Certificate], kind: str, error: str):
+        self.ok = ok
+        self.chain = chain
+        self.kind = kind
+        self.error = error
+
+class _Search:
+    def __init__(self):
+        self.hint_kind = ""
+        self.hint_error = ""
+        self.found: list[Certificate] = []
+
+def _note(s: _Search, kind: str, msg: str) -> None:
+    if s.hint_kind == "":
+        s.hint_kind = kind
+        s.hint_error = msg
+
+def _usage_ok(chain: list[Certificate], usages: list[str]) -> bool:
+    wanted: list[str] = usages
+    if len(wanted) == 0:
+        wanted = [OID_EKU_SERVER_AUTH]
+    if OID_EKU_ANY in wanted:
+        return True
+    for u in wanted:
+        good: bool = True
+        for c in chain:
+            if c.ext_key_usage_present and len(c.ext_key_usage) > 0:
+                if u not in c.ext_key_usage and OID_EKU_ANY not in c.ext_key_usage:
+                    good = False
+                    break
+        if good:
+            return True
+    return False
+
+def _same_cert(a: Certificate, b: Certificate) -> bool:
+    return a.raw == b.raw
+
+def _link_ok(child: Certificate, parent: Certificate, chain: list[Certificate], is_root: bool, opts: VerifyOptions, s: _Search) -> bool:
+    """Checks that make `parent` an acceptable issuer of `child`; `chain` is
+    the path so far, ending in `child`."""
+    if len(parent.unhandled_critical) > 0:
+        _note(s, "unhandled_critical", "certificate has an unhandled critical extension " + parent.unhandled_critical[0])
+        return False
+    if opts.now < parent.not_before:
+        _note(s, "not_yet_valid", "certificate is not valid yet")
+        return False
+    if opts.now > parent.not_after:
+        _note(s, "expired", "certificate has expired")
+        return False
+    if not is_root:
+        if not parent.basic_constraints_present or not parent.is_ca:
+            _note(s, "not_authorized_to_sign", "certificate is not a CA")
+            return False
+    else:
+        if (parent.version == 3 and not parent.basic_constraints_present) or (parent.basic_constraints_present and not parent.is_ca):
+            _note(s, "not_authorized_to_sign", "trust anchor is not a CA")
+            return False
+    if parent.key_usage != 0 and (parent.key_usage & KU_CERT_SIGN) == 0:
+        _note(s, "not_authorized_to_sign", "CA certificate does not allow certificate signing")
+        return False
+    if parent.basic_constraints_present and parent.max_path_len >= 0:
+        if len(chain) - 1 > parent.max_path_len:
+            _note(s, "too_many_intermediates", "path length constraint exceeded")
+            return False
+    if parent.name_constraints_present:
+        for c in chain:
+            msg: str = _check_constraints(parent, c)
+            if msg != "":
+                _note(s, "name_constraint", msg)
+                return False
+    sig: int = check_signature_from(child, parent)
+    if sig == SIG_BAD:
+        _note(s, "bad_signature", "signature check failed")
+        return False
+    if sig == SIG_UNSUPPORTED and not opts.allow_unverified_signatures:
+        _note(s, "unsupported_signature", "cannot verify the signature algorithm")
+        return False
+    return True
+
+def _candidate_ok(child: Certificate, parent: Certificate) -> bool:
+    if not names_equal(child.issuer, parent.subject):
+        return False
+    if len(child.authority_key_id) > 0 and len(parent.subject_key_id) > 0 and child.authority_key_id != parent.subject_key_id:
+        return False
+    return True
+
+def _extend(chain: list[Certificate], opts: VerifyOptions, s: _Search) -> bool:
+    child: Certificate = chain[len(chain) - 1]
+    if len(chain) > opts.max_depth:
+        _note(s, "too_many_intermediates", "chain is too long")
+        return False
+    for root in opts.roots:
+        if _candidate_ok(child, root):
+            if _link_ok(child, root, chain, True, opts, s):
+                full: list[Certificate] = []
+                for c in chain:
+                    full.append(c)
+                full.append(root)
+                if _usage_ok(full, opts.usages):
+                    s.found = full
+                    return True
+                _note(s, "incompatible_usage", "certificate chain does not allow the requested key usage")
+    for inter in opts.intermediates:
+        seen: bool = False
+        for c2 in chain:
+            if _same_cert(c2, inter):
+                seen = True
+        if seen:
+            continue
+        if _candidate_ok(child, inter):
+            if _link_ok(child, inter, chain, False, opts, s):
+                chain.append(inter)
+                done: bool = _extend(chain, opts, s)
+                if done:
+                    return True
+                chain.pop()
+    return False
+
+def verify_chain(leaf: Certificate, opts: VerifyOptions) -> VerifyResult:
+    """Build and validate a path from `leaf` to one of `opts.roots`. Never
+    raises: inspect `ok`, `kind` and `error` of the result."""
+    s: _Search = _Search()
+    if len(leaf.unhandled_critical) > 0:
+        return VerifyResult(False, [], "unhandled_critical", "certificate has an unhandled critical extension " + leaf.unhandled_critical[0])
+    if opts.dns_name != "":
+        if not verify_hostname(leaf, opts.dns_name):
+            return VerifyResult(False, [], "name_mismatch", "certificate is not valid for " + opts.dns_name)
+    if opts.now < leaf.not_before:
+        return VerifyResult(False, [], "not_yet_valid", "certificate is not valid yet")
+    if opts.now > leaf.not_after:
+        return VerifyResult(False, [], "expired", "certificate has expired")
+    for root in opts.roots:
+        if _same_cert(root, leaf):
+            one: list[Certificate] = [leaf]
+            if _usage_ok(one, opts.usages):
+                return VerifyResult(True, one, "", "")
+            return VerifyResult(False, [], "incompatible_usage", "certificate does not allow the requested key usage")
+    chain: list[Certificate] = [leaf]
+    if _extend(chain, opts, s):
+        return VerifyResult(True, s.found, "", "")
+    if s.hint_kind != "":
+        return VerifyResult(False, [], s.hint_kind, s.hint_error)
+    return VerifyResult(False, [], "unknown_authority", "certificate signed by unknown authority")

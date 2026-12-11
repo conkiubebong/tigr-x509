@@ -1,0 +1,85 @@
+ok_3level	OK
+ok_wildcard	OK
+wildcard_two_labels	ERR:CertNotValidForName(InvalidNameContext { expected: DnsName("a.b.wild.example"), presented: ["DnsName(\"leaf.example\")", "DnsName(\"*.wild.example\")"] })
+wildcard_bare	ERR:CertNotValidForName(InvalidNameContext { expected: DnsName("wild.example"), presented: ["DnsName(\"leaf.example\")", "DnsName(\"*.wild.example\")"] })
+wrong_host	ERR:CertNotValidForName(InvalidNameContext { expected: DnsName("other.example"), presented: ["DnsName(\"leaf.example\")", "DnsName(\"*.wild.example\")"] })
+case_insensitive_host	OK
+trailing_dot_host	OK
+no_host_check	OK
+missing_intermediate	ERR:UnknownIssuer
+no_roots	ERR:UnknownIssuer
+intermediate_as_root	OK
+leaf_as_root	ERR:UnknownIssuer
+client_usage_requested	ERR:RequiredEkuNotFoundContext(RequiredEkuNotFoundContext { required: KeyPurposeId(1.3.6.1.5.5.7.3.2), present: [KeyPurposeId(1.3.6.1.5.5.7.3.1)] })
+any_usage_requested	SKIP
+before_validity	ERR:CertNotValidYet { time: UnixTime(1704161045), not_before: UnixTime(1704164645) }
+after_validity	ERR:CertExpired { time: UnixTime(1776164645), not_after: UnixTime(1740164645) }
+leaf_expired	ERR:CertExpired { time: UnixTime(1704524645), not_after: UnixTime(1704200645) }
+intermediate_expired	ERR:CertExpired { time: UnixTime(1704524645), not_after: UnixTime(1704200645) }
+root_expired	OK
+intermediate_not_ca	ERR:EndEntityUsedAsCa
+intermediate_no_basic_constraints	ERR:EndEntityUsedAsCa
+pathlen0_root_with_intermediate	OK
+pathlen0_root_direct_leaf	OK
+pathlen1_two_intermediates	OK
+pathlen_inter0_leaf_ok	OK
+pathlen_inter0_with_child_inter	ERR:PathLenConstraintViolated
+leaf_client_only_server_requested	ERR:RequiredEkuNotFoundContext(RequiredEkuNotFoundContext { required: KeyPurposeId(1.3.6.1.5.5.7.3.1), present: [KeyPurposeId(1.3.6.1.5.5.7.3.2)] })
+leaf_client_only_client_requested	OK
+leaf_any_eku	ERR:RequiredEkuNotFoundContext(RequiredEkuNotFoundContext { required: KeyPurposeId(1.3.6.1.5.5.7.3.1), present: [KeyPurposeId(2.5.29.37.0)] })
+leaf_no_eku	OK
+inter_eku_server_leaf_both	OK
+inter_eku_server_client_requested	ERR:RequiredEkuNotFoundContext(RequiredEkuNotFoundContext { required: KeyPurposeId(1.3.6.1.5.5.7.3.2), present: [KeyPurposeId(1.3.6.1.5.5.7.3.1)] })
+inter_eku_client_leaf_server	ERR:RequiredEkuNotFoundContext(RequiredEkuNotFoundContext { required: KeyPurposeId(1.3.6.1.5.5.7.3.1), present: [KeyPurposeId(1.3.6.1.5.5.7.3.2)] })
+nc_permitted_ok	OK
+nc_dns_outside	ERR:NameConstraintViolation
+nc_ip_outside	ERR:NameConstraintViolation
+nc_email_ok	ERR:NameConstraintViolation
+nc_email_outside	ERR:NameConstraintViolation
+nc_subdomain_ok	OK
+nc_exclude_ok	OK
+nc_exclude_dns_hit	ERR:NameConstraintViolation
+nc_exclude_ip_hit	ERR:NameConstraintViolation
+nc_leading_dot_apex	ERR:NameConstraintViolation
+nc_leading_dot_sub	OK
+nc_on_root_ok	OK
+nc_on_root_violated	ERR:NameConstraintViolation
+leaf_unhandled_critical	ERR:parse UnsupportedCriticalExtension
+intermediate_unhandled_critical	ERR:UnsupportedCriticalExtension
+ca_without_keycertsign	OK
+tampered_signature	ERR:InvalidSignatureForPublicKey
+tampered_tbs	ERR:InvalidSignatureForPublicKey
+same_subject_decoy_first	OK
+same_subject_real_first	OK
+decoy_root_only	ERR:InvalidSignatureForPublicKey
+decoy_root_and_real	OK
+cross_signed_other_root	OK
+self_signed_not_trusted	ERR:UnknownIssuer
+self_signed_trusted	OK
+root_without_basic_constraints	OK
+cn_only_no_san	ERR:CertNotValidForName(InvalidNameContext { expected: DnsName("cn-only.example"), presented: [] })
+ip_v4_match	OK
+ip_v4_mismatch	ERR:CertNotValidForName(InvalidNameContext { expected: IpAddress(V4(Ipv4Addr([192, 0, 2, 6]))), presented: ["IpAddress(192.0.2.5)", "IpAddress(2001:db8::5)"] })
+ip_v6_match	OK
+ip_v6_bracketed	ERR:servername InvalidDnsNameError
+ip_v6_long_form	OK
+ip_as_dns	ERR:CertNotValidForName(InvalidNameContext { expected: DnsName("ip"), presented: ["IpAddress(192.0.2.5)", "IpAddress(2001:db8::5)"] })
+deep_5_intermediates	OK
+tigr_local_tls_localhost	OK
+tigr_local_tls_ipv4	OK
+tigr_local_tls_ipv6	OK
+tigr_local_tls_other_host	ERR:CertNotValidForName(InvalidNameContext { expected: DnsName("example.org"), presented: ["DnsName(\"localhost\")", "DnsName(\"dev.local\")", "IpAddress(127.0.0.1)", "IpAddress(0::1)"] })
+tigr_local_tls_untrusted	ERR:UnknownIssuer
+tigr_local_tls_expired	ERR:CertExpired { time: UnixTime(1738724645), not_after: UnixTime(1735700645) }
+tigr_leaf_ok	ERR:NameConstraintViolation
+tigr_leaf_wildcard	ERR:NameConstraintViolation
+tigr_leaf_client_usage	ERR:NameConstraintViolation
+tigr_leaf_wrong_host	ERR:NameConstraintViolation
+tigr_leaf_ca_not_trusted	ERR:UnknownIssuer
+tigr_ca_self_trusted	SKIP
+tigr_probe_dns	OK
+tigr_probe_wild	ERR:NameConstraintViolation
+tigr_probe_ip	OK
+tigr_probe_email	OK
+tigr_probe_uri	OK
+tigr_san_only_ok	OK

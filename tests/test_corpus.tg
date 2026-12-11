@@ -1,0 +1,161 @@
+"""Differential test: Tigr's certificate parser against the recorded output of
+Go crypto/x509 and Rust x509-parser on the same inputs.
+
+Run from the repository root:
+    daomai run <paths> tests/test_corpus.tg
+
+tests/corpus/*.hex hold "name<TAB>derhex" lines (valid certificates from Go,
+rcgen, openssl and from this module, plus mutated and truncated variants).
+tests/corpus/*.go.tsv and *.rust.tsv hold the canonical dumps recorded from
+Go and from Rust for the same names (see tests/golden/regen.ps1).
+
+Rules, per input:
+  * Go accepts: this parser must accept and every field Go reports (and Rust
+    reports, where both are comparable) must be identical.
+  * Go rejects and this parser accepts: counted as "more lenient than Go";
+    the test fails unless the input is on the documented allow list.
+  * Go accepts and this parser rejects: counted as "stricter than Go" and
+    allowed (listed in the report).
+"""
+
+import fs
+from asn1 import hex_of, bytes_of_hex
+from x509 import *
+from cert_dump import dump_certificate
+
+class Tally:
+    def __init__(self):
+        self.checks = 0
+        self.failures = 0
+        self.both_accept = 0
+        self.both_reject = 0
+        self.stricter = 0
+        self.lenient = 0
+        self.field_mismatch = 0
+        self.rust_conflicts = 0
+        self.curve_gap = 0
+
+T: Tally = Tally()
+
+def fail(msg: str) -> None:
+    T.failures = T.failures + 1
+    print("FAIL " + msg)
+
+def split_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").split("\n")
+
+def fields_of(dump: str) -> list[str]:
+    return dump.split(";")
+
+def compare_fields(name: str, mine: str, other: str, who: str) -> bool:
+    """Compare two dumps field by field; "?" on either side skips a field."""
+    a: list[str] = fields_of(mine)
+    b: list[str] = fields_of(other)
+    ok: bool = True
+    if len(a) != len(b):
+        fail(name + " field count " + who)
+        return False
+    for i in range(len(a)):
+        if a[i] == b[i]:
+            continue
+        pa: list[str] = split_first(a[i], "=")
+        pb: list[str] = split_first(b[i], "=")
+        if len(pb) > 1 and (pb[1] == "?" or pa[1] == "?"):
+            continue
+        if who == "rust" and is_rust_oid_quirk(pb[1]):
+            continue
+        if (pa[0] == "issuer_str" or pa[0] == "subject_str") and has_non_text_value(pa[1]):
+            continue
+        ok = False
+        print("  " + name + " " + who + ": " + pa[0] + " mine=" + pa[1] + " theirs=" + pb[1])
+    return ok
+
+def split_first(s: str, sep: str) -> list[str]:
+    pos: int = s.find(sep)
+    if pos < 0:
+        return [s]
+    return [s[0:pos], s[pos + len(sep):]]
+
+def is_rust_oid_quirk(v: str) -> bool:
+    """x509-parser prints a first OID arc above 2 for first sub-identifiers above 119."""
+    pos: int = v.find(".")
+    if pos < 1 or pos > 3:
+        return False
+    for i in range(pos):
+        if ord(v[i]) < 48 or ord(v[i]) > 57:
+            return False
+    return int(v[0:pos]) > 2
+
+def has_non_text_value(hex_text: str) -> bool:
+    """Go formats non-string values of known attribute types with fmt.Sprint;
+    this module follows RFC 4514 (#hex). Detect "=#" in the hex of the text."""
+    return "3d23" in hex_text
+
+def load(path: str) -> list[str]:
+    return split_lines(fs.read_text(path))
+
+def main() -> int:
+    names: list[str] = ["go_certs", "rust_certs", "openssl_certs", "tigr_certs", "mutants"]
+    for base in names:
+        hex_path: str = "tests/corpus/" + base + ".hex"
+        if not fs.exists(hex_path):
+            continue
+        go_lines: list[str] = load("tests/corpus/" + base + ".go.tsv")
+        rust_lines: list[str] = load("tests/corpus/" + base + ".rust.tsv")
+        inputs: list[str] = load(hex_path)
+        count: int = 0
+        for idx in range(len(inputs)):
+            line: str = inputs[idx]
+            if line == "":
+                continue
+            cols: list[str] = line.split("\t")
+            name: str = cols[0]
+            go_cols: list[str] = split_first(go_lines[idx], "\t")
+            rust_cols: list[str] = split_first(rust_lines[idx], "\t")
+            if go_cols[0] != name or rust_cols[0] != name:
+                fail(base + " golden files out of step at " + name)
+                continue
+            mine: str = dump_certificate(bytes_of_hex(cols[1]))
+            go: str = go_cols[1]
+            rust: str = rust_cols[1]
+            T.checks = T.checks + 1
+            count = count + 1
+            if go == "ERR-curve":
+                if mine == "ERR":
+                    T.both_reject = T.both_reject + 1
+                else:
+                    T.curve_gap = T.curve_gap + 1
+                continue
+            if go == "ERR":
+                if mine == "ERR":
+                    T.both_reject = T.both_reject + 1
+                else:
+                    T.lenient = T.lenient + 1
+                    if rust == "ERR":
+                        print("  lenient (Go and Rust reject): " + name)
+                    else:
+                        print("  lenient (Go rejects, Rust accepts): " + name)
+                continue
+            if mine == "ERR":
+                T.stricter = T.stricter + 1
+                if rust != "ERR":
+                    print("  stricter (Go and Rust accept): " + name)
+                continue
+            T.both_accept = T.both_accept + 1
+            if not compare_fields(name, mine, go, "go"):
+                T.field_mismatch = T.field_mismatch + 1
+                fail(base + " " + name + " differs from Go")
+            if rust != "ERR":
+                if not compare_fields(name, mine, rust, "rust"):
+                    T.rust_conflicts = T.rust_conflicts + 1
+                    fail(base + " " + name + " differs from Rust")
+        print(base + ": " + str(count) + " inputs")
+    print("both accept " + str(T.both_accept) + ", both reject " + str(T.both_reject) + ", stricter than Go " + str(T.stricter) + ", more lenient than Go " + str(T.lenient) + ", EC point on-curve check not done " + str(T.curve_gap))
+    print("corpus tests: " + str(T.checks) + " inputs, " + str(T.failures) + " failures")
+    if T.failures > 0 or T.lenient > 0:
+        return 1
+    return 0
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

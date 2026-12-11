@@ -1,0 +1,19 @@
+"""X.509 certificates for Tigr: parse, verify and generate.
+
+    from x509 import parse_certificate_pem, verify_chain, VerifyOptions
+
+Parsing: `parse_certificate(der)`, `parse_certificate_pem(data)`,
+`parse_certificates_pem(data)`. Verification: `verify_chain`,
+`verify_hostname`. Generation: `generate_self_signed`, `issue_certificate`,
+`generate_local_tls_certificate`. Failures raise `X509Error` (parsing and
+building) or are reported in a `VerifyResult` (verification).
+"""
+
+from ._name import X509Error, NameAttr, Name, parse_name, name_string, names_equal, encode_name
+from ._oid import *
+from ._ip import parse_ip, format_ip, ip_in_network
+from ._cert import Extension, IpConstraint, Certificate, parse_certificate
+from ._key import SIG_OK, SIG_BAD, SIG_UNSUPPORTED, ed25519_public_key, ed25519_sign, ed25519_spki, ed25519_private_key_der, parse_ed25519_private_key, ed25519_private_key_pem, parse_ed25519_private_key_pem, check_signature, check_signature_from
+from ._verify import VerifyOptions, VerifyResult, verify_chain, verify_hostname
+from ._build import CertParams, LocalTlsCertificate, issue_certificate, generate_self_signed, certificate_pem, generate_local_tls_certificate
+from ._api import parse_certificate_pem, parse_certificates_pem, fingerprint_sha256, certificate_summary

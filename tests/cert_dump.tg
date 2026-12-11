@@ -1,0 +1,108 @@
+"""Canonical certificate dump shared by the differential tests. The format is
+the one printed by tests/golden/dump_go.go and the Rust dumper."""
+
+from asn1 import hex_of, utf8_encode
+from x509 import *
+
+def _h(b: list[int]) -> str:
+    if len(b) == 0:
+        return "-"
+    return hex_of(b)
+
+def _esc(s: str) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    for i in range(len(s)):
+        c: int = ord(s[i])
+        if c < 32 or c >= 127:
+            out.append("\\x" + digits[(c >> 4) & 15] + digits[c & 15])
+        else:
+            out.append(s[i])
+    return "".join(out)
+
+def _list(items: list[str]) -> str:
+    if len(items) == 0:
+        return "-"
+    escaped: list[str] = []
+    for s in items:
+        escaped.append(_esc(s))
+    return ",".join(escaped)
+
+def _strip_zeros(s: str) -> str:
+    i: int = 0
+    while i < len(s) - 1 and s[i] == "0":
+        i = i + 1
+    return s[i:]
+
+def _ranges(items: list[IpConstraint]) -> str:
+    out: list[str] = []
+    for r in items:
+        out.append(hex_of(r.ip) + "/" + hex_of(r.mask))
+    return _list(out)
+
+def dump_certificate(der: list[int]) -> str:
+    c: Certificate = Certificate()
+    try:
+        c = parse_certificate(der)
+    except X509Error as e:
+        return "ERR"
+    f: list[str] = []
+    f.append("v=" + str(c.version))
+    f.append("serial=" + _strip_zeros(c.serial_hex))
+    f.append("sigalg=" + c.sig_alg_oid)
+    f.append("issuer=" + _h(c.issuer.der))
+    f.append("subject=" + _h(c.subject.der))
+    f.append("issuer_str=" + hex_of(utf8_encode(name_string(c.issuer))))
+    f.append("subject_str=" + hex_of(utf8_encode(name_string(c.subject))))
+    f.append("nb=" + str(c.not_before))
+    f.append("na=" + str(c.not_after))
+    f.append("keyalg=" + c.key_alg_oid)
+    f.append("pub=" + _h(c.public_key))
+    f.append("sig=" + _h(c.signature))
+    if c.basic_constraints_present:
+        if c.is_ca:
+            f.append("ca=T")
+        else:
+            f.append("ca=F")
+        f.append("pathlen=" + str(c.max_path_len))
+    else:
+        f.append("ca=-")
+        f.append("pathlen=-")
+    if c.key_usage_present:
+        f.append("ku=" + str(c.key_usage))
+    else:
+        f.append("ku=-")
+    if c.ext_key_usage_present:
+        f.append("eku=" + _list(c.ext_key_usage))
+    else:
+        f.append("eku=-")
+    f.append("dns=" + _list(c.dns_names))
+    f.append("email=" + _list(c.emails))
+    f.append("uri=" + _list(c.uris))
+    ips: list[str] = []
+    for ip in c.ip_addresses:
+        ips.append(hex_of(ip))
+    f.append("ip=" + _list(ips))
+    f.append("ski=" + _h(c.subject_key_id))
+    f.append("aki=" + _h(c.authority_key_id))
+    exts: list[str] = []
+    for e in c.extensions:
+        if e.critical:
+            exts.append(e.oid + ":C")
+        else:
+            exts.append(e.oid + ":N")
+    f.append("exts=" + _list(exts))
+    f.append("unhandled=" + _list(c.unhandled_critical))
+    f.append("pd=" + _list(c.permitted_dns))
+    f.append("ed=" + _list(c.excluded_dns))
+    f.append("pi=" + _ranges(c.permitted_ips))
+    f.append("ei=" + _ranges(c.excluded_ips))
+    f.append("pe=" + _list(c.permitted_emails))
+    f.append("ee=" + _list(c.excluded_emails))
+    f.append("pu=" + _list(c.permitted_uris))
+    f.append("eu=" + _list(c.excluded_uris))
+    f.append("crl=" + _list(c.crl_distribution_points))
+    f.append("ocsp=" + _list(c.ocsp_servers))
+    f.append("issuers=" + _list(c.issuing_certificate_urls))
+    f.append("policies=" + _list(c.policies))
+    return ";".join(f)

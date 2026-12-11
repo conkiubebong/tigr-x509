@@ -2,13 +2,29 @@
 
 ## Capabilities
 
-Distribution `tigr-x509` will expose `import x509`. No capability is released yet.
+Distribution `tigr-x509` exposes `import x509`.
 
 | Capability | Public API | Verified targets |
 | --- | --- | --- |
+| Parse certificates (DER, PEM) with extensions | `parse_certificate`, `parse_certificate_pem`, `parse_certificates_pem`, `Certificate` | windows-x64 (linux-x64 parse only) |
+| Names, IP text | `Name`, `name_string`, `names_equal`, `encode_name`, `parse_ip`, `format_ip` | windows-x64 |
+| Chain and host verification | `verify_chain`, `VerifyOptions`, `VerifyResult`, `verify_hostname` | windows-x64 |
+| Generate Ed25519 certificates and keys | `generate_local_tls_certificate`, `generate_self_signed`, `issue_certificate`, `ed25519_private_key_pem` | windows-x64 |
 
 ## Source ownership
 
+| Path | Owns |
+| --- | --- |
+| `x509/_cert.tg` | `Certificate`, `parse_certificate`, extension parsing |
+| `x509/_name.tg` | `Name`, `X509Error`, name text and encoding |
+| `x509/_verify.tg` | chain building and validation, host matching, name constraints |
+| `x509/_build.tg` | `CertParams`, certificate generation |
+| `x509/_key.tg` | Ed25519 keys, PKCS#8, signature checks |
+| `x509/_ip.tg`, `_oid.tg`, `_api.tg` | IP text, OID and key usage constants, PEM conveniences |
+| `tests/` | tests, recorded corpus (`tests/corpus`) and generators (`tests/golden`) |
+
 ## Dependencies
 
-- No import edges found.
+- `tigr-asn1` (`asn1`, `pem`): DER reading and writing, PEM.
+- `tigr-ed25519` (`ed25519_api`): Ed25519 sign and verify; it needs `tigr-bytesutil`.
+- `tigr-sha256` (`sha256`): key identifiers and fingerprints; needs `tigr-bytesutil`.

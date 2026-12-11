@@ -1,0 +1,30 @@
+"""Prints Tigr's parse error (or OK) for named inputs of a corpus file.
+Usage: daomai run <paths> tests/explain.tg tests/corpus/mutants.hex NAME...
+"""
+
+import fs
+import sys
+from asn1 import bytes_of_hex
+from x509 import *
+
+def main() -> int:
+    args: list[str] = sys.argv
+    path: str = args[1]
+    for line in fs.read_text(path).replace("\r\n", "\n").split("\n"):
+        if line == "":
+            continue
+        cols: list[str] = line.split("\t")
+        wanted: bool = False
+        for i in range(2, len(args)):
+            if args[i] == cols[0]:
+                wanted = True
+        if not wanted:
+            continue
+        try:
+            c: Certificate = parse_certificate(bytes_of_hex(cols[1]))
+            print(cols[0] + " OK")
+        except X509Error as e:
+            print(cols[0] + " " + e.msg)
+    return 0
+
+main()

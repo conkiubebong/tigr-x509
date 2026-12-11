@@ -1,0 +1,318 @@
+"""Distinguished names (RFC 5280 section 4.1.2.4)."""
+
+from asn1 import Asn1Error, Tlv, read_tlv, children, raw, content, decode_oid, decode_string, decode_int, decode_bit_string, decode_octet_string, decode_bool, decode_time, decode_null, hex_of, latin1_decode, encode_oid, encode_sequence, encode_set_of, encode_utf8_string, encode_printable_string, encode_ia5_string, is_printable_text, concat
+from asn1 import TAG_SET, TAG_SEQUENCE, TAG_OID, TAG_INTEGER, TAG_BIT_STRING, TAG_OCTET_STRING, TAG_UTC_TIME, TAG_GENERALIZED_TIME, TAG_BOOLEAN, TAG_NULL, TAG_UTF8_STRING, TAG_PRINTABLE_STRING, TAG_T61_STRING, TAG_IA5_STRING, TAG_NUMERIC_STRING, TAG_BMP_STRING
+from ._oid import OID_COMMON_NAME, OID_SERIAL_NUMBER, OID_COUNTRY, OID_LOCALITY, OID_PROVINCE, OID_STREET_ADDRESS, OID_ORGANIZATION, OID_ORGANIZATIONAL_UNIT, OID_POSTAL_CODE, OID_DOMAIN_COMPONENT, OID_EMAIL_ADDRESS
+
+class X509Error(Exception):
+    """Raised for malformed certificates, names and extensions, and for invalid
+    arguments to the builders."""
+    def __init__(self, msg: str):
+        super().__init__(msg)
+        self.msg = msg
+
+class NameAttr:
+    """One AttributeTypeAndValue. `rdn` numbers the RelativeDistinguishedName
+    it belongs to (0 is the first, outermost one in the encoding). `is_text`
+    tells whether `value` holds the decoded string; otherwise only the DER of
+    the value (`der`) is meaningful."""
+    def __init__(self, oid: str, value: str, is_text: bool, der: list[int], rdn: int):
+        self.oid = oid
+        self.value = value
+        self.is_text = is_text
+        self.der = der
+        self.rdn = rdn
+
+class Name:
+    """A parsed Name: `attrs` lists the attributes in encoding order and
+    `der` is the complete DER of the Name."""
+    def __init__(self, attrs: list[NameAttr], der: list[int]):
+        self.attrs = attrs
+        self.der = der
+
+    def get(self, oid: str) -> str:
+        """Value of the first text attribute with this OID, or ""."""
+        for a in self.attrs:
+            if a.oid == oid and a.is_text:
+                return a.value
+        return ""
+
+    def common_name(self) -> str:
+        return self.get(OID_COMMON_NAME)
+
+    def organization(self) -> str:
+        return self.get(OID_ORGANIZATION)
+
+    def country(self) -> str:
+        return self.get(OID_COUNTRY)
+
+    def is_empty(self) -> bool:
+        return len(self.attrs) == 0
+
+def _printable_ok(c: int) -> bool:
+    if c >= 97 and c <= 122:
+        return True
+    if c >= 65 and c <= 90:
+        return True
+    if c >= 48 and c <= 57:
+        return True
+    if c >= 39 and c <= 41:
+        return True
+    if c >= 43 and c <= 47:
+        return True
+    return c == 32 or c == 58 or c == 61 or c == 63 or c == 42 or c == 38
+
+def name_string_value(data: list[int], t: Tlv) -> str:
+    """Decode a string inside a name the way real certificates need it: like
+    Go's crypto/x509, PrintableString also admits '*' and '&', T61String is
+    Latin-1, BMPString drops a trailing U+0000 and rejects surrogates and
+    noncharacters. Raises X509Error."""
+    body: list[int] = data[t.body:t.end]
+    if t.tag == TAG_PRINTABLE_STRING:
+        for c in body:
+            if not _printable_ok(c):
+                raise X509Error("x509: invalid PrintableString")
+        return latin1_decode(body)
+    if t.tag == TAG_BMP_STRING:
+        n: int = len(body)
+        if n % 2 != 0:
+            raise X509Error("x509: invalid BMPString")
+        if n >= 2 and body[n - 1] == 0 and body[n - 2] == 0:
+            n = n - 2
+        parts: list[str] = []
+        i: int = 0
+        while i < n:
+            u: int = body[i] * 256 + body[i + 1]
+            if u == 0xFFFE or u == 0xFFFF or (u >= 0xFDD0 and u <= 0xFDEF) or (u >= 0xD800 and u <= 0xDFFF):
+                raise X509Error("x509: invalid BMPString")
+            parts.append(chr(u))
+            i = i + 2
+        return "".join(parts)
+    try:
+        return decode_string(data, t)
+    except Asn1Error as e:
+        raise X509Error("x509: " + e.msg)
+
+def _is_text_tag(tag: int) -> bool:
+    return tag == TAG_UTF8_STRING or tag == TAG_PRINTABLE_STRING or tag == TAG_T61_STRING or tag == TAG_IA5_STRING or tag == TAG_NUMERIC_STRING or tag == TAG_BMP_STRING
+
+def _check_other_value(data: list[int], t: Tlv) -> None:
+    tag: int = t.tag
+    try:
+        if tag == TAG_INTEGER:
+            decode_int(data, t)
+        elif tag == TAG_BIT_STRING:
+            decode_bit_string(data, t)
+        elif tag == TAG_OCTET_STRING:
+            decode_octet_string(data, t)
+        elif tag == TAG_OID:
+            decode_oid(data, t)
+        elif tag == TAG_UTC_TIME or tag == TAG_GENERALIZED_TIME:
+            decode_time(data, t)
+        elif tag == TAG_BOOLEAN:
+            decode_bool(data, t)
+        elif tag == TAG_NULL:
+            decode_null(data, t)
+    except Asn1Error as e:
+        raise X509Error("x509: invalid RDNSequence: invalid attribute value: " + e.msg)
+
+def parse_name(data: list[int], t: Tlv) -> Name:
+    """Parse the Name whose SEQUENCE element is `t`."""
+    if t.tag != TAG_SEQUENCE:
+        raise X509Error("x509: invalid RDNSequence")
+    attrs: list[NameAttr] = []
+    rdn_index: int = 0
+    try:
+        for rdn in children(data, t):
+            if rdn.tag != TAG_SET:
+                raise X509Error("x509: invalid RDNSequence")
+            for atv in children(data, rdn):
+                if atv.tag != TAG_SEQUENCE:
+                    raise X509Error("x509: invalid RDNSequence: invalid attribute")
+                kids: list[Tlv] = children(data, atv)
+                if len(kids) < 1 or kids[0].tag != TAG_OID:
+                    raise X509Error("x509: invalid RDNSequence: invalid attribute type")
+                if len(kids) != 2:
+                    raise X509Error("x509: invalid RDNSequence: invalid attribute value")
+                oid: str = decode_oid(data, kids[0])
+                v: Tlv = kids[1]
+                if _is_text_tag(v.tag):
+                    attrs.append(NameAttr(oid, name_string_value(data, v), True, raw(data, v), rdn_index))
+                else:
+                    _check_other_value(data, v)
+                    attrs.append(NameAttr(oid, "", False, raw(data, v), rdn_index))
+            rdn_index = rdn_index + 1
+    except Asn1Error as e:
+        raise X509Error("x509: " + e.msg)
+    return Name(attrs, raw(data, t))
+
+def _short_name(oid: str) -> str:
+    if oid == OID_COUNTRY:
+        return "C"
+    if oid == OID_ORGANIZATION:
+        return "O"
+    if oid == OID_ORGANIZATIONAL_UNIT:
+        return "OU"
+    if oid == OID_COMMON_NAME:
+        return "CN"
+    if oid == OID_SERIAL_NUMBER:
+        return "SERIALNUMBER"
+    if oid == OID_LOCALITY:
+        return "L"
+    if oid == OID_PROVINCE:
+        return "ST"
+    if oid == OID_STREET_ADDRESS:
+        return "STREET"
+    if oid == OID_POSTAL_CODE:
+        return "POSTALCODE"
+    return ""
+
+def name_string(name: Name) -> str:
+    """RFC 2253 style text exactly as Go's pkix.RDNSequence.String prints it:
+    the RDNs in reverse order joined by ",", attributes of one RDN joined by
+    "+", known attribute types by their short names (CN, O, ...), the
+    characters , + " \\ < > ; escaped, a leading or trailing space and a
+    leading # escaped; values that are not strings as TYPE=#hex(DER) (RFC 4514; Go prints a Go formatted value for known types)."""
+    if len(name.attrs) == 0:
+        return ""
+    rdn_count: int = name.attrs[len(name.attrs) - 1].rdn + 1
+    groups: list[list[int]] = []
+    for _ in range(rdn_count):
+        groups.append([])
+    for i in range(len(name.attrs)):
+        groups[name.attrs[i].rdn].append(i)
+    out: list[str] = []
+    r: int = rdn_count - 1
+    first_rdn: bool = True
+    while r >= 0:
+        if not first_rdn:
+            out.append(",")
+        first_rdn = False
+        first_attr: bool = True
+        for idx in groups[r]:
+            a: NameAttr = name.attrs[idx]
+            if not first_attr:
+                out.append("+")
+            first_attr = False
+            short: str = _short_name(a.oid)
+            if not a.is_text:
+                if short == "":
+                    short = a.oid
+                out.append(short + "=#" + hex_of(a.der))
+                continue
+            if short == "":
+                short = a.oid
+            out.append(short + "=")
+            n: int = len(a.value)
+            for k in range(n):
+                ch: str = a.value[k]
+                esc: bool = False
+                if ch == "," or ch == "+" or ch == "\"" or ch == "\\" or ch == "<" or ch == ">" or ch == ";":
+                    esc = True
+                elif ch == " ":
+                    esc = k == 0 or k == n - 1
+                elif ch == "#":
+                    esc = k == 0
+                if esc:
+                    out.append("\\")
+                out.append(ch)
+        r = r - 1
+    return "".join(out)
+
+def _normalize(s: str) -> str:
+    """Case-insensitive, space-collapsed form used for RFC 5280 name matching."""
+    parts: list[str] = []
+    word: list[str] = []
+    for i in range(len(s)):
+        c: str = s[i]
+        if c == " ":
+            if len(word) > 0:
+                parts.append("".join(word))
+                word = []
+        else:
+            word.append(c)
+    if len(word) > 0:
+        parts.append("".join(word))
+    return " ".join(parts).lower()
+
+def names_equal(a: Name, b: Name) -> bool:
+    """True when the names are byte-identical or match under RFC 5280
+    section 7.1 (same attribute types in the same order, string values equal
+    ignoring case and runs of spaces)."""
+    if len(a.der) == len(b.der):
+        same: bool = True
+        for i in range(len(a.der)):
+            if a.der[i] != b.der[i]:
+                same = False
+                break
+        if same:
+            return True
+    if len(a.attrs) != len(b.attrs):
+        return False
+    for i2 in range(len(a.attrs)):
+        x: NameAttr = a.attrs[i2]
+        y: NameAttr = b.attrs[i2]
+        if x.oid != y.oid or x.rdn != y.rdn or x.is_text != y.is_text:
+            return False
+        if x.is_text:
+            if _normalize(x.value) != _normalize(y.value):
+                return False
+        else:
+            if hex_of(x.der) != hex_of(y.der):
+                return False
+    return True
+
+def _attr_oid(key: str) -> str:
+    k: str = key.upper()
+    if k == "CN":
+        return OID_COMMON_NAME
+    if k == "O":
+        return OID_ORGANIZATION
+    if k == "OU":
+        return OID_ORGANIZATIONAL_UNIT
+    if k == "C":
+        return OID_COUNTRY
+    if k == "L":
+        return OID_LOCALITY
+    if k == "ST":
+        return OID_PROVINCE
+    if k == "STREET":
+        return OID_STREET_ADDRESS
+    if k == "POSTALCODE":
+        return OID_POSTAL_CODE
+    if k == "SERIALNUMBER":
+        return OID_SERIAL_NUMBER
+    if k == "DC":
+        return OID_DOMAIN_COMPONENT
+    if k == "EMAILADDRESS":
+        return OID_EMAIL_ADDRESS
+    return key
+
+def encode_name(pairs: list[str]) -> list[int]:
+    """DER Name from a flat list [key, value, key, value, ...] where key is
+    a short name (CN, O, OU, C, L, ST, STREET, POSTALCODE, SERIALNUMBER, DC,
+    emailAddress) or a dotted OID. Each pair becomes its own RDN, in the
+    order given (outermost first). Country and DC use PrintableString/IA5String
+    as the RFCs require when possible; other values are PrintableString when
+    that alphabet allows it and UTF8String otherwise."""
+    if len(pairs) % 2 != 0:
+        raise X509Error("x509: name pairs must be key, value, key, value, ...")
+    rdns: list[list[int]] = []
+    i: int = 0
+    while i < len(pairs):
+        oid: str = _attr_oid(pairs[i])
+        value: str = pairs[i + 1]
+        enc: list[int] = []
+        try:
+            if oid == OID_DOMAIN_COMPONENT or oid == OID_EMAIL_ADDRESS:
+                enc = encode_ia5_string(value)
+            elif oid == OID_COUNTRY or (is_printable_text(value) and oid != OID_COMMON_NAME and oid != OID_ORGANIZATION and oid != OID_ORGANIZATIONAL_UNIT and oid != OID_LOCALITY and oid != OID_PROVINCE):
+                enc = encode_printable_string(value)
+            else:
+                enc = encode_utf8_string(value)
+            atv: list[int] = encode_sequence([encode_oid(oid), enc])
+            rdns.append(encode_set_of([atv]))
+        except Asn1Error as e:
+            raise X509Error("x509: " + e.msg)
+        i = i + 2
+    return encode_sequence(rdns)

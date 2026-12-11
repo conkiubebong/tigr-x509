@@ -1,0 +1,94 @@
+"""Public keys, PKCS#8 Ed25519 private keys and signature checks.
+
+Signatures are checked with tigr-ed25519. ECDSA and RSA certificates parse,
+chain and validate in every other respect, but their signatures report
+SIG_UNSUPPORTED until Tigr has released primitives for them."""
+
+from asn1 import Asn1Error, Tlv, parse, children, decode_oid, decode_int, decode_octet_string, decode_bit_string, BitString, encode_sequence, encode_oid, encode_int, encode_octet_string, encode_bit_string, concat
+from asn1 import TAG_SEQUENCE, TAG_INTEGER, TAG_OID, TAG_OCTET_STRING, TAG_BIT_STRING
+from pem import Block, encode, decode_all, PemError
+from ed25519_api import sign_bytes, verify_bytes, derive_public_key_bytes
+from ._name import X509Error
+from ._oid import OID_KEY_ED25519, OID_SIG_ED25519
+from ._cert import Certificate
+
+SIG_OK: int = 0
+SIG_BAD: int = 1
+SIG_UNSUPPORTED: int = 2
+
+def ed25519_public_key(seed: list[int]) -> list[int]:
+    """The 32 byte public key for a 32 byte private seed."""
+    if len(seed) != 32:
+        raise X509Error("x509: an Ed25519 seed is 32 bytes")
+    return derive_public_key_bytes(seed)
+
+def ed25519_sign(seed: list[int], message: list[int]) -> list[int]:
+    """Ed25519 signature (64 bytes) of `message`."""
+    if len(seed) != 32:
+        raise X509Error("x509: an Ed25519 seed is 32 bytes")
+    return sign_bytes(seed, message)
+
+def ed25519_spki(public_key: list[int]) -> list[int]:
+    """DER SubjectPublicKeyInfo of an Ed25519 public key (RFC 8410)."""
+    if len(public_key) != 32:
+        raise X509Error("x509: an Ed25519 public key is 32 bytes")
+    return encode_sequence([encode_sequence([encode_oid(OID_KEY_ED25519)]), encode_bit_string(public_key, 0)])
+
+def ed25519_private_key_der(seed: list[int]) -> list[int]:
+    """DER PKCS#8 PrivateKeyInfo of an Ed25519 seed (RFC 8410). Treat the
+    result as a secret."""
+    if len(seed) != 32:
+        raise X509Error("x509: an Ed25519 seed is 32 bytes")
+    return encode_sequence([encode_int(0), encode_sequence([encode_oid(OID_KEY_ED25519)]), encode_octet_string(encode_octet_string(seed))])
+
+def parse_ed25519_private_key(der: list[int]) -> list[int]:
+    """The 32 byte seed inside a DER PKCS#8 Ed25519 private key. Raises
+    X509Error for any other key type or malformed data."""
+    try:
+        t: Tlv = parse(der)
+        if t.tag != TAG_SEQUENCE:
+            raise X509Error("x509: malformed PKCS#8 private key")
+        k: list[Tlv] = children(der, t)
+        if len(k) < 3 or k[0].tag != TAG_INTEGER or k[1].tag != TAG_SEQUENCE or k[2].tag != TAG_OCTET_STRING:
+            raise X509Error("x509: malformed PKCS#8 private key")
+        if decode_int(der, k[0]) != 0:
+            raise X509Error("x509: unsupported PKCS#8 version")
+        alg: list[Tlv] = children(der, k[1])
+        if len(alg) != 1 or alg[0].tag != TAG_OID or decode_oid(der, alg[0]) != OID_KEY_ED25519:
+            raise X509Error("x509: private key is not Ed25519")
+        inner: list[int] = decode_octet_string(der, k[2])
+        it: Tlv = parse(inner)
+        if it.tag != TAG_OCTET_STRING or it.end - it.body != 32:
+            raise X509Error("x509: malformed Ed25519 private key")
+        return inner[it.body:it.end]
+    except Asn1Error as e:
+        raise X509Error("x509: malformed PKCS#8 private key")
+
+def ed25519_private_key_pem(seed: list[int]) -> str:
+    """PKCS#8 PEM text of an Ed25519 seed ("PRIVATE KEY" block)."""
+    return encode(Block("PRIVATE" + " KEY", [], [], ed25519_private_key_der(seed)))
+
+def parse_ed25519_private_key_pem(data: list[int]) -> list[int]:
+    """The seed of the first "PRIVATE KEY" block in `data` (PEM bytes)."""
+    for b in decode_all(data):
+        if b.type == "PRIVATE" + " KEY":
+            return parse_ed25519_private_key(b.data)
+    raise X509Error("x509: no PKCS#8 private key block found")
+
+def check_signature(cert: Certificate, signer_key_alg_oid: str, signer_public_key: list[int]) -> int:
+    """Check the signature of `cert` against the signer's public key.
+    Returns SIG_OK, SIG_BAD, or SIG_UNSUPPORTED when the algorithm has no
+    verifier in Tigr yet."""
+    if cert.sig_alg_oid == OID_SIG_ED25519:
+        if signer_key_alg_oid != OID_KEY_ED25519:
+            return SIG_BAD
+        if len(signer_public_key) != 32 or len(cert.signature) != 64:
+            return SIG_BAD
+        if verify_bytes(signer_public_key, cert.tbs, cert.signature):
+            return SIG_OK
+        return SIG_BAD
+    return SIG_UNSUPPORTED
+
+def check_signature_from(cert: Certificate, signer: Certificate) -> int:
+    """Check `cert`'s signature with the public key of certificate `signer`."""
+    return check_signature(cert, signer.key_alg_oid, signer.public_key)

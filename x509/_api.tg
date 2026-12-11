@@ -1,0 +1,49 @@
+"""Conveniences: PEM input, fingerprints and a text summary."""
+
+from asn1 import hex_of
+from pem import decode_all
+from sha256 import sha256
+from ._name import X509Error, name_string
+from ._cert import Certificate, parse_certificate
+from ._ip import format_ip
+from ._oid import oid_name
+
+def parse_certificates_pem(data: list[int]) -> list[Certificate]:
+    """Every "CERTIFICATE" block of PEM bytes `data`, parsed in order (other
+    block types are skipped). Raises X509Error if one is malformed."""
+    out: list[Certificate] = []
+    for b in decode_all(data):
+        if b.type == "CERTIFICATE":
+            out.append(parse_certificate(b.data))
+    return out
+
+def parse_certificate_pem(data: list[int]) -> Certificate:
+    """The first certificate of PEM bytes `data`. Raises X509Error if there
+    is none."""
+    certs: list[Certificate] = parse_certificates_pem(data)
+    if len(certs) == 0:
+        raise X509Error("x509: no CERTIFICATE block found")
+    return certs[0]
+
+def fingerprint_sha256(cert: Certificate) -> str:
+    """Lowercase hex SHA-256 of the DER encoding."""
+    return hex_of(sha256(cert.raw))
+
+def certificate_summary(cert: Certificate) -> str:
+    """Multi-line text of the main fields, for logs and diagnostics."""
+    lines: list[str] = []
+    lines.append("version: " + str(cert.version))
+    lines.append("serial: " + cert.serial_hex)
+    lines.append("signature algorithm: " + oid_name(cert.sig_alg_oid))
+    lines.append("issuer: " + name_string(cert.issuer))
+    lines.append("subject: " + name_string(cert.subject))
+    lines.append("not before: " + str(cert.not_before))
+    lines.append("not after: " + str(cert.not_after))
+    lines.append("public key: " + oid_name(cert.key_alg_oid))
+    if cert.basic_constraints_present:
+        lines.append("ca: " + str(cert.is_ca) + " path length: " + str(cert.max_path_len))
+    for d in cert.dns_names:
+        lines.append("dns: " + d)
+    for a in cert.ip_addresses:
+        lines.append("ip: " + format_ip(a))
+    return "\n".join(lines)

@@ -1,0 +1,12 @@
+[package]
+name = "x509-golden"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+x509-parser = "0.18"
+rcgen = "0.14"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
+pki-types = { package = "rustls-pki-types", version = "1" }
+hex = "0.4"

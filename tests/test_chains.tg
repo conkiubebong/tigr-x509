@@ -1,0 +1,91 @@
+"""Chain verification against recorded verdicts of Go crypto/x509 (Verify) and
+Rust rustls-webpki on 67 Ed25519 scenarios (tests/golden/gen_chains.go).
+
+Run from the repository root: daomai run <paths> tests/test_chains.tg
+
+Pass/fail: the accept/reject decision must equal Go's for every scenario.
+Reported, not failed: differences in the reason (Go folds several reasons into
+"unknown authority"), and the decisions where rustls-webpki differs.
+"""
+
+import fs
+from asn1 import bytes_of_hex
+from x509 import *
+
+class Tally:
+    def __init__(self):
+        self.total = 0
+        self.agree_go = 0
+        self.failures = 0
+        self.kind_diff = 0
+        self.webpki_diff = 0
+
+T: Tally = Tally()
+
+def split_lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").split("\n")
+
+def certs_of(field: str) -> list[Certificate]:
+    out: list[Certificate] = []
+    if field == "-":
+        return out
+    for h in field.split(","):
+        out.append(parse_certificate(bytes_of_hex(h)))
+    return out
+
+def kind_matches(mine: str, go: str) -> bool:
+    if mine == "":
+        return go == "OK"
+    want: str = go
+    if want.startswith("ERR:"):
+        want = want[4:]
+    if mine == want:
+        return True
+    if want == "expired" and mine == "not_yet_valid":
+        return True
+    if want == "unknown_authority" and (mine == "bad_signature" or mine == "not_authorized_to_sign"):
+        return True
+    return False
+
+def main() -> int:
+    scen: list[str] = split_lines(fs.read_text("tests/corpus/chains.tsv"))
+    go: list[str] = split_lines(fs.read_text("tests/corpus/chains.go.tsv"))
+    rust: list[str] = split_lines(fs.read_text("tests/corpus/chains.rust.tsv"))
+    for idx in range(len(scen)):
+        if scen[idx] == "":
+            continue
+        f: list[str] = scen[idx].split("\t")
+        name: str = f[0]
+        g: list[str] = go[idx].split("\t")
+        r: list[str] = rust[idx].split("\t")
+        T.total = T.total + 1
+        opts: VerifyOptions = VerifyOptions(int(f[1]), certs_of(f[4]), certs_of(f[5]))
+        if f[2] != "-":
+            opts.dns_name = f[2]
+        if f[3] == "client":
+            opts.usages = [OID_EKU_CLIENT_AUTH]
+        elif f[3] == "any":
+            opts.usages = [OID_EKU_ANY]
+        leaf: Certificate = parse_certificate(bytes_of_hex(f[6]))
+        res: VerifyResult = verify_chain(leaf, opts)
+        go_ok: bool = g[1] == "OK"
+        if res.ok == go_ok:
+            T.agree_go = T.agree_go + 1
+        else:
+            T.failures = T.failures + 1
+            print("FAIL " + name + ": mine ok=" + str(res.ok) + " (" + res.kind + ") go=" + g[1])
+        if res.ok == go_ok and not kind_matches(res.kind, g[1]):
+            T.kind_diff = T.kind_diff + 1
+            print("  reason differs " + name + ": mine " + res.kind + ", go " + g[1])
+        if r[1] != "SKIP" and res.ok != (r[1] == "OK"):
+            T.webpki_diff = T.webpki_diff + 1
+            print("  webpki differs " + name + ": mine ok=" + str(res.ok) + ", webpki " + r[1][0:40])
+    print("chain scenarios: " + str(T.total) + ", same decision as Go: " + str(T.agree_go) + ", reason differs: " + str(T.kind_diff) + ", differs from webpki: " + str(T.webpki_diff))
+    print("chain tests: " + str(T.total) + " scenarios, " + str(T.failures) + " failures")
+    if T.failures > 0:
+        return 1
+    return 0
+
+code: int = main()
+if code != 0:
+    raise ValueError("tests failed")

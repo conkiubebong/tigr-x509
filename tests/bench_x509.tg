@@ -1,0 +1,47 @@
+"""Timing of certificate parsing, generation and chain verification (native release build)."""
+
+import time
+from x509 import *
+
+def seed_of(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(32):
+        out.append((i * 5 + n) % 256)
+    return out
+
+def main() -> int:
+    t0: float = time.monotonic()
+    lc: LocalTlsCertificate = generate_local_tls_certificate(seed_of(1), ["localhost", "127.0.0.1", "::1"], 1700000000, 365)
+    t1: float = time.monotonic()
+    print("generate self-signed (key, SHA-256 ids, sign): " + str((t1 - t0) * 1000.0) + " ms")
+    n: int = 300
+    total: int = 0
+    for i in range(n):
+        c: Certificate = parse_certificate(lc.cert_der)
+        total = total + len(c.dns_names)
+    t2: float = time.monotonic()
+    secs: float = t2 - t1
+    mb: float = float(len(lc.cert_der) * n) / 1048576.0
+    print("parse: " + str(secs * 1000.0 / float(n)) + " ms per certificate (" + str(len(lc.cert_der)) + " bytes), " + str(mb / secs) + " MB/s")
+    c2: Certificate = parse_certificate(lc.cert_der)
+    t3: float = time.monotonic()
+    for i in range(20):
+        r: VerifyResult = verify_chain(c2, VerifyOptions(1700000100, [c2], []))
+    t4: float = time.monotonic()
+    print("verify_chain (trust anchor = leaf, no signature): " + str((t4 - t3) * 1000.0 / 20.0) + " ms")
+    ca: CertParams = CertParams(["CN", "CA"], 1700000000, 1800000000)
+    ca.is_ca = True
+    cader: list[int] = generate_self_signed(seed_of(2), ca)
+    cac: Certificate = parse_certificate(cader)
+    lp: CertParams = CertParams(["CN", "leaf"], 1700000000, 1800000000)
+    lp.dns_names = ["leaf.example"]
+    lder: list[int] = issue_certificate(lp, ed25519_public_key(seed_of(3)), cac.subject.der, seed_of(2), cac.subject_key_id)
+    leaf: Certificate = parse_certificate(lder)
+    t5: float = time.monotonic()
+    for i in range(20):
+        r2: VerifyResult = verify_chain(leaf, VerifyOptions(1700000100, [cac], []))
+    t6: float = time.monotonic()
+    print("verify_chain (leaf + CA, one Ed25519 verification): " + str((t6 - t5) * 1000.0 / 20.0) + " ms")
+    return 0
+
+main()

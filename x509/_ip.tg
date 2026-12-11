@@ -1,0 +1,161 @@
+"""IPv4 and IPv6 text and byte conversion, and CIDR matching."""
+
+def _parse_v4(text: str) -> list[int]:
+    out: list[int] = []
+    parts: list[str] = text.split(".")
+    if len(parts) != 4:
+        return []
+    for p in parts:
+        if len(p) == 0 or len(p) > 3:
+            return []
+        v: int = 0
+        for i in range(len(p)):
+            c: int = ord(p[i])
+            if c < 48 or c > 57:
+                return []
+            v = v * 10 + (c - 48)
+        if len(p) > 1 and p[0] == "0":
+            return []
+        if v > 255:
+            return []
+        out.append(v)
+    return out
+
+def _hex_value(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+def _parse_groups(text: str) -> list[int]:
+    """Parse colon separated hex groups (and a trailing IPv4 address) into
+    16 bit values; [-1] on error. An empty text gives an empty list."""
+    out: list[int] = []
+    if text == "":
+        return out
+    parts: list[str] = text.split(":")
+    for idx in range(len(parts)):
+        p: str = parts[idx]
+        if idx == len(parts) - 1 and "." in p:
+            v4: list[int] = _parse_v4(p)
+            if len(v4) != 4:
+                return [-1]
+            out.append(v4[0] * 256 + v4[1])
+            out.append(v4[2] * 256 + v4[3])
+            continue
+        if len(p) == 0 or len(p) > 4:
+            return [-1]
+        v: int = 0
+        for i in range(len(p)):
+            h: int = _hex_value(ord(p[i]))
+            if h < 0:
+                return [-1]
+            v = v * 16 + h
+        out.append(v)
+    return out
+
+def parse_ip(text: str) -> list[int]:
+    """Bytes of an IPv4 (4) or IPv6 (16) address given as text, or an empty
+    list when `text` is not an address. Zone suffixes ("%eth0") are not
+    accepted."""
+    if ":" not in text:
+        return _parse_v4(text)
+    pos: int = text.find("::")
+    if pos >= 0 and text.find("::", pos + 1) >= 0:
+        return []
+    groups: list[int] = []
+    if pos >= 0:
+        head: list[int] = _parse_groups(text[0:pos])
+        tail: list[int] = _parse_groups(text[pos + 2:])
+        if (len(head) > 0 and head[0] == -1) or (len(tail) > 0 and tail[0] == -1):
+            return []
+        if len(head) + len(tail) > 7:
+            return []
+        for g in head:
+            groups.append(g)
+        for _ in range(8 - len(head) - len(tail)):
+            groups.append(0)
+        for g in tail:
+            groups.append(g)
+    else:
+        groups = _parse_groups(text)
+        if len(groups) != 8 or groups[0] == -1:
+            return []
+    out: list[int] = []
+    for g in groups:
+        out.append(g >> 8)
+        out.append(g & 255)
+    return out
+
+def _hex_group(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    s: str = ""
+    started: bool = False
+    shift: int = 12
+    while shift >= 0:
+        d: int = (v >> shift) & 15
+        if d != 0 or started or shift == 0:
+            s = s + digits[d]
+            started = True
+        shift = shift - 4
+    return s
+
+def format_ip(b: list[int]) -> str:
+    """Text of a 4 or 16 byte address (IPv6 per RFC 5952, as Go prints it).
+    Other lengths give "?" followed by hex."""
+    if len(b) == 4:
+        return str(b[0]) + "." + str(b[1]) + "." + str(b[2]) + "." + str(b[3])
+    if len(b) != 16:
+        return "?"
+    # IPv4-mapped addresses print as dotted quads
+    mapped: bool = True
+    for i in range(10):
+        if b[i] != 0:
+            mapped = False
+    if mapped and b[10] == 255 and b[11] == 255:
+        return format_ip(b[12:16])
+    groups: list[int] = []
+    for i in range(8):
+        groups.append(b[2 * i] * 256 + b[2 * i + 1])
+    best_start: int = -1
+    best_len: int = 0
+    i2: int = 0
+    while i2 < 8:
+        if groups[i2] == 0:
+            j: int = i2
+            while j < 8 and groups[j] == 0:
+                j = j + 1
+            if j - i2 > best_len:
+                best_len = j - i2
+                best_start = i2
+            i2 = j
+        else:
+            i2 = i2 + 1
+    if best_len < 2:
+        best_start = -1
+        best_len = 0
+    parts: list[str] = []
+    k: int = 0
+    out: str = ""
+    while k < 8:
+        if k == best_start:
+            out = out + "::"
+            k = k + best_len
+            continue
+        if len(out) > 0 and out[len(out) - 1] != ":":
+            out = out + ":"
+        out = out + _hex_group(groups[k])
+        k = k + 1
+    return out
+
+def ip_in_network(ip: list[int], net: list[int], mask: list[int]) -> bool:
+    """True when `ip` lies in the network `net` under `mask` (same length)."""
+    if len(ip) != len(net) or len(net) != len(mask):
+        return False
+    for i in range(len(ip)):
+        if (ip[i] & mask[i]) != (net[i] & mask[i]):
+            return False
+    return True
